@@ -21,6 +21,14 @@
 
 <h2>App</h2>
 
+<div class="row" id="mail-row">
+  <div>
+    <div class="label">Default mail app</div>
+    <div class="hint" id="mail-status">Checking…</div>
+  </div>
+  <button class="action" id="mail-default" type="button">Set as default</button>
+</div>
+
 <div class="row">
   <div>
     <div class="label">Taskbar badge</div>
@@ -67,6 +75,22 @@
     <div class="hint">Launch Minimail when you sign in to Windows.</div>
   </div>
   <button class="toggle" id="p-launchOnStartup" type="button" aria-label="Start at login"></button>
+</div>
+
+<div class="row">
+  <div>
+    <div class="label">Compose from</div>
+    <div class="hint">The account an email link opens when it is clicked outside Minimail. A link inside an account opens a compose in that account.</div>
+  </div>
+  <select id="compose-from" aria-label="Compose from"></select>
+</div>
+
+<div class="row">
+  <div>
+    <div class="label">Troubleshooting</div>
+    <div class="hint">Keeps the last 300 link, download and compose steps in memory, never on disk. Copy them when a link or a download does not behave, and paste them into a bug report.</div>
+  </div>
+  <button class="action" id="copy-activity" type="button">Copy activity</button>
 </div>
 
 <div class="foot"><span class="wordmark">MINIMA<span class="accent">I</span>L</span> <span id="version"></span></div>

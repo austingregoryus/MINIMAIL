@@ -29,4 +29,16 @@ contextBridge.exposeInMainWorld('minimail', {
   // Whether the shell's page is on screen: not minimized, not fully covered.
   setVisible: (visible) => ipcRenderer.send('shell:visibility', visible === true),
   onSound: (fn) => ipcRenderer.on('shell:sound', () => fn()),
+  // The "Send email from" window: what it is asking about, and its answer.
+  pickerOpen: () => ipcRenderer.invoke('picker:open'),
+  pick: (id, always) => ipcRenderer.send('picker:pick', { id, always }),
+  cancelPick: () => ipcRenderer.send('picker:cancel'),
+  // Which account mailto: links from outside the app open in; null = ask each time.
+  setComposeFrom: (id) => ipcRenderer.invoke('compose:set-from', id),
+  // Windows' default mail app.
+  mailStatus: () => ipcRenderer.invoke('mail:status'),
+  makeDefaultMail: () => ipcRenderer.invoke('mail:make-default'),
+  onMailStatus: (fn) => ipcRenderer.on('mail:status', (_e, status) => fn(status)),
+  // The last few hundred link and download steps, put on the clipboard for a bug report.
+  copyActivity: () => ipcRenderer.invoke('diag:copy-activity'),
 });

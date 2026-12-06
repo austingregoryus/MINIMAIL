@@ -1,7 +1,7 @@
 {
   "name": "minimail",
   "productName": "Minimail",
-  "version": "0.6.1",
+  "version": "0.7.1",
   "description": "One window for all your web mail - Gmail, Outlook, Yahoo, Proton and more",
   "private": true,
   "license": "MIT",
@@ -53,7 +53,8 @@
       "runAfterFinish": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "Minimail"
+      "shortcutName": "Minimail",
+      "include": "build/installer.nsh"
     }
   },
   "devDependencies": {

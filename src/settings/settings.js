@@ -66,10 +66,53 @@ function renderAccounts(accounts) {
   });
 }
 
+// Which account email links from outside the app open in: a choice, or asking each time.
+function renderComposeFrom(accounts, composeFrom) {
+  const select = document.getElementById('compose-from');
+  const ids = ['', ...accounts.map((a) => a.id)];
+  const same = ids.length === select.options.length && ids.every((id, i) => select.options[i].value === id);
+  if (!same) {
+    select.textContent = '';
+    for (const id of ids) {
+      const option = document.createElement('option');
+      option.value = id;
+      const account = accounts.find((a) => a.id === id);
+      option.textContent = account ? account.label || account.providerName : 'Ask each time';
+      select.appendChild(option);
+    }
+  }
+  select.value = accounts.some((a) => a.id === composeFrom) ? composeFrom : '';
+  select.disabled = accounts.length < 2; // with one account there is nothing to choose
+}
+
+// Whether Windows opens email links here. Windows decides that in its own
+// Settings; the button opens them on this app's page there, and the text says
+// what to do once they are open.
+function showMailStatus(status) {
+  const row = document.getElementById('mail-row');
+  const hint = document.getElementById('mail-status');
+  const button = document.getElementById('mail-default');
+  if (!status || !status.supported) {
+    row.hidden = true;
+    return;
+  }
+  if (status.dev) {
+    hint.textContent = 'Only the installed app can be Windows’ default mail app.';
+    button.hidden = true;
+  } else if (status.default) {
+    hint.textContent = 'Minimail is Windows’ default mail app: email links open here.';
+    button.hidden = true;
+  } else {
+    hint.textContent = 'Make Minimail the app Windows opens for email links. Windows keeps that choice in its own Settings, so this button opens them on Minimail’s page.';
+    button.hidden = false;
+  }
+}
+
 async function init() {
   document.getElementById('version').textContent = await api.getVersion();
   const { accounts, prefs } = await api.list();
   renderAccounts(accounts);
+  renderComposeFrom(accounts, prefs.composeFrom);
   for (const key of APP_KEYS) {
     const btn = document.getElementById('p-' + key);
     setToggle(btn, !!prefs[key]);
@@ -78,7 +121,30 @@ async function init() {
       if (updated) setToggle(btn, !!updated[key]);
     });
   }
+
+  const select = document.getElementById('compose-from');
+  select.addEventListener('change', async () => {
+    select.value = (await api.setComposeFrom(select.value || null)) || ''; // show what the app saved
+  });
+  document.getElementById('mail-default').addEventListener('click', async () => {
+    const hint = document.getElementById('mail-status');
+    // The status is asked for again when this window gets the focus back.
+    hint.textContent = await api.makeDefaultMail()
+      ? 'Windows’ Settings is open on Minimail’s page: click Set default at the top of it, then come back here.'
+      : 'Windows’ Settings did not open. Open the Start menu, type “default apps”, choose Minimail, then click Set default.';
+  });
+  showMailStatus(await api.mailStatus());
+  api.onMailStatus(showMailStatus);
+  const copy = document.getElementById('copy-activity');
+  copy.addEventListener('click', async () => {
+    const count = await api.copyActivity();
+    copy.textContent = count ? `Copied ${count} steps` : 'Nothing recorded yet';
+    setTimeout(() => (copy.textContent = 'Copy activity'), 1800);
+  });
 }
 
 init();
-api.onState((state) => renderAccounts(state.accounts || []));
+api.onState((state) => {
+  renderAccounts(state.accounts || []);
+  renderComposeFrom(state.accounts || [], (state.prefs || {}).composeFrom);
+});

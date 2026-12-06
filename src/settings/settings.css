@@ -73,3 +73,19 @@ h2 + .row, .acc-head + #accounts { border-top: none; }
 .wordmark .accent { color: #8ab4f8; }
 .foot .wordmark { font-size: 13px; }
 .foot #version { margin-left: 6px; }
+
+/* A row's control can also be a button or a list. */
+.action {
+  flex: none; font: inherit; font-size: 13px; color: #e8eaed;
+  background: #3c4043; border: none; border-radius: 6px; padding: 6px 12px; cursor: pointer;
+}
+.action:hover { background: #4d5156; }
+.action[hidden] { display: none; }
+select {
+  flex: none; max-width: 170px; font: inherit; font-size: 13px; color: #e8eaed;
+  background: #3c4043; border: 1px solid #5f6368; border-radius: 6px; padding: 5px 8px;
+}
+select:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
+select:disabled { opacity: 0.6; }
+
+.row[hidden] { display: none; }

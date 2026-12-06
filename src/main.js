@@ -13,10 +13,12 @@ const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const os = require('node:os');
+const { execFile } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const { badgeImage, dotImage } = require('./badge');
 const { parseEmail, parseFeed, mergeFeed, unwrapGoogleRedirect, sanitizeFilename, formatCount, createRiseTracker, riseStep, settleCheckIn, CHECKIN_ZERO_HOLD_MS, MUTE_UNTIL_TURNED_OFF, isMuted, notificationPlan, withNotifyDefaults } = require('./parsers');
 const { PROVIDERS, PROVIDER_ORDER, classifyUrl, webUrl, accountColor } = require('./providers');
+const { mailClientEntries, CLIENT_KEY } = require('./mailclient');
 
 const DIAGNOSTIC = ['--autotest', '--shot', '--experiment', '--online', '--probe', '--bench'].find((flag) => process.argv.includes(flag));
 if (DIAGNOSTIC && app.isPackaged) process.exit(2);
@@ -114,8 +116,21 @@ const debug = (...args) => {
   if (DEBUG) console.log(...args);
 };
 
+// The last few hundred link and download steps, in memory only — nothing is
+// written to disk. Settings can copy them, for when a link or a download does
+// not behave and there is no other way to see what the page actually did.
+const ACTIVITY_LINES = 300;
+const activity = [];
+function trace(kind, ...parts) {
+  const line = `${new Date().toTimeString().slice(0, 8)} ${kind} ${parts.map((p) => String(p).slice(0, 400)).join(' ')}`;
+  if (DEBUG) console.log(line);
+  if (activity.length >= ACTIVITY_LINES) activity.shift();
+  activity.push(line);
+}
+
 let win = null;
 let settingsWin = null;
+let pickerWin = null; // "Send email from" — which account a mailto: link should open
 let lastDownload = null; // consumed by the shell on startup, so early downloads never lose their toast
 // accountId -> { view|null, count, titleCount, email, seenKeys, rise, host, signedIn, loading,
 //                sleepTimer, pollTimer, polling, repoll, lastCrash }
@@ -139,7 +154,10 @@ let playSound = () => {
   if (win && !win.isDestroyed()) win.webContents.send('shell:sound');
 };
 let openInBrowser = (url, options) =>
-  shell.openExternal(url, options).catch(() => debug('[link] could not be opened'));
+  shell.openExternal(url, options).catch((err) => {
+    debug('[link] could not be opened');
+    trace('browser', 'could not open', String(err).slice(0, 160));
+  });
 
 const settingsPath = path.join(app.getPath('userData'), 'settings.json');
 const backupPath = settingsPath.replace(/\.json$/, '.bak.json');
@@ -153,6 +171,7 @@ let settings = {
   sleepWhenAway: false, // also unload the account being shown, once the window has been out of sight for a while (Gmail only)
   dozeOthers: false, // also unload services that have no feed, and reload them out of sight now and then to check
   launchOnStartup: false,
+  composeFrom: null, // the account mailto: links from outside the app open in, instead of asking; null = ask
   mutedUntil: 0, // when the global mute ends (ms); MUTE_UNTIL_TURNED_OFF for "until I turn it back on"; 0 = not muted
 };
 
@@ -210,6 +229,7 @@ function publicPrefs() {
     dozeOthers,
     sidebarCollapsed,
     launchOnStartup,
+    composeFrom: accountRecord(settings.composeFrom) ? settings.composeFrom : null, // an account that was removed is not a choice
     mutedUntil: isMuted(settings.mutedUntil) ? Number(settings.mutedUntil) : 0, // 0 = not muted
   };
 }
@@ -352,9 +372,11 @@ const isBlankUrl = (url) => !url || /^about:blank$|^blob:/i.test(url);
 function startDownload(item, wc) {
   const savePath = uniquePath(downloadDir(), sanitizeFilename(item.getFilename()));
   item.setSavePath(savePath);
+  trace('download', 'start', JSON.stringify(item.getFilename()), `from ${wc && !wc.isDestroyed() ? wc.getURL().slice(0, 160) : 'a closed page'} via ${item.getURL().slice(0, 160)}`);
   item.once('done', (_e, state) => {
     reservedPaths.delete(downloadPathKey(savePath));
     lastDownload = { id: crypto.randomUUID(), file: path.basename(savePath), path: state === 'completed' ? savePath : null, failed: state !== 'completed' };
+    trace('download', state, JSON.stringify(item.getFilename()), `${item.getReceivedBytes()} of ${item.getTotalBytes()} bytes`, item.getMimeType());
     if (win && !win.isDestroyed()) win.webContents.send('download:done', lastDownload);
   });
   // The window that started the download has done its job: close the hidden
@@ -626,6 +648,34 @@ function trackMailbox(id, wc) {
   pushAccounts();
 }
 
+// What a page offers for moving a compose into a window of its own: the labels
+// of controls that sound like that, and nothing else. Read only, like the
+// avatar probe. It is noted so that an option that pops replies out for the
+// user can be built on what the page really has.
+const POP_OUT_CONTROLS = `(() => {
+  const seen = new Set(), out = [];
+  for (const el of document.querySelectorAll('[data-tooltip],[aria-label],[title]')) {
+    const text = ['data-tooltip', 'aria-label', 'title'].map((a) => el.getAttribute(a)).filter(Boolean).join(' | ');
+    if (!/pop|full-?screen|new window|expand|maximi|undock/i.test(text) || seen.has(text)) continue;
+    seen.add(text);
+    const cls = typeof el.className === 'string' ? el.className : (el.className && el.className.baseVal) || '';
+    out.push(text.slice(0, 40) + ' <' + el.tagName.toLowerCase() + ' class="' + cls.slice(0, 40) + '">');
+  }
+  return out;
+})()`;
+
+function noteCompose(id, wc, url) {
+  trace('compose', 'open in the page', String(url).slice(0, 200));
+  // The controls of a reply that has just opened are drawn a moment later.
+  setTimeout(() => {
+    if (wc.isDestroyed()) return;
+    wc.executeJavaScript(POP_OUT_CONTROLS, true).then(
+      (found) => trace('compose', 'pop-out controls', Array.isArray(found) && found.length ? found.join(' ; ') : 'none found'),
+      () => {},
+    );
+  }, 700);
+}
+
 function attachView(id) {
   sessionFor(id);
   const view = new WebContentsView({
@@ -634,8 +684,12 @@ function attachView(id) {
   view.setBackgroundColor('#141519'); // the app's own background, so loading into a dark-themed inbox doesn't flash white
   const wc = view.webContents;
   wc.on('did-navigate', () => trackMailbox(id, wc));
-  wc.on('did-navigate-in-page', (_event, _url, isMainFrame) => {
-    if (isMainFrame) trackMailbox(id, wc);
+  wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+    if (!isMainFrame) return;
+    trackMailbox(id, wc);
+    // Gmail marks its address with "?compose=<draft id>" while a compose or a
+    // reply is open — as remembered from the page, not yet confirmed on a real one.
+    if (/[?&]compose=/.test(url)) noteCompose(id, wc, url);
   });
   wc.on('page-title-updated', (_e, title) => onTitle(id, title));
   wc.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
@@ -1185,6 +1239,7 @@ async function removeAccount(id) {
   clearInterval(rec.pollTimer);
   views.delete(id);
   settings.accounts = settings.accounts.filter((a) => a.id !== id);
+  if (settings.composeFrom === id) settings.composeFrom = null; // a removed account cannot be the one mailto: links open in
   if (settings.activeId === id) {
     settings.activeId = settings.accounts.length ? settings.accounts[0].id : null;
     if (settings.activeId) switchTo(settings.activeId);
@@ -1230,7 +1285,9 @@ let providerMenu = (x, y) => {
 
 function openExternally(url, inBackground) {
   const target = webUrl(url);
-  if (target) openInBrowser(target.href, process.platform === 'darwin' ? { activate: !inBackground } : undefined);
+  if (!target) return;
+  trace('browser', target.href);
+  openInBrowser(target.href, process.platform === 'darwin' ? { activate: !inBackground } : undefined);
 }
 
 function accountIdFor(wc) {
@@ -1248,6 +1305,163 @@ const providerForWebContents = (wc) => {
   return id && !removingAccounts.has(id) ? providerOf(id) : null;
 };
 
+// ---------------------------------------------------------------------------
+// "Send email from" — a mailto: link from outside the app
+// ---------------------------------------------------------------------------
+
+const PICKER_WIDTH = 340;
+let pickerMailTo = null; // the link the picker is about
+let pickerFocusedAt = 0;
+
+function closePicker() {
+  const picker = pickerWin;
+  pickerWin = null;
+  pickerMailTo = null;
+  if (picker && !picker.isDestroyed()) picker.destroy();
+}
+
+function setComposeFrom(id) {
+  settings.composeFrom = accountRecord(id) ? id : null;
+  saveSettings();
+  pushAccounts();
+  return settings.composeFrom;
+}
+
+const pickerAccounts = () =>
+  accountsPayload().map(({ id, label, avatar, color, providerName, providerColor, mark }) => ({ id, label, avatar, color, providerName, providerColor, mark }));
+
+// A mailto: link from outside the app. Where there is a choice to make, a
+// small picker appears over the top of the window — unless an account is set
+// to always be used, or only one exists.
+function mailToFromOutside(mailtoUrl) {
+  const chosen = accountRecord(settings.composeFrom) ? settings.composeFrom : null;
+  if (!chosen && settings.accounts.length > 1) return showComposePicker(mailtoUrl);
+  closePicker();
+  const only = accountRecord(chosen || settings.accounts[0]?.id);
+  if (only) return openMailTo(mailtoUrl, null, only.id);
+  focusApp(); // no account yet: the welcome screen is what there is to show
+}
+
+function showComposePicker(mailtoUrl) {
+  closePicker();
+  focusApp(); // the picker sits over the window, so the window has to be up
+  pickerMailTo = mailtoUrl;
+  pickerFocusedAt = 0;
+  const picker = new BrowserWindow({
+    width: PICKER_WIDTH,
+    height: 240, // sized to its content just before it is shown
+    useContentSize: true,
+    show: false,
+    frame: false,
+    resizable: false,
+    skipTaskbar: true,
+    parent: win && !win.isDestroyed() ? win : undefined, // stays above the main window, and goes with it when it is minimized
+    backgroundColor: '#1b1d23',
+    title: 'Send email',
+    autoHideMenuBar: true,
+    webPreferences: { preload: path.join(__dirname, 'preloads', 'shell.js'), sandbox: true },
+  });
+  pickerWin = picker;
+  picker.setMenu(null);
+  picker.once('ready-to-show', async () => {
+    const height = await picker.webContents.executeJavaScript('Math.ceil(document.body.getBoundingClientRect().bottom)').catch(() => 0);
+    if (pickerWin !== picker || picker.isDestroyed() || !height) return;
+    picker.setContentSize(PICKER_WIDTH, height);
+    placePicker(height);
+    trace('mailto', 'asking which account', String(pickerMailTo).slice(0, 120));
+    (DIAGNOSTIC ? picker.showInactive() : picker.show());
+  });
+  // Clicking anywhere else lets it go — but only once it has had focus to
+  // lose, so one that appears behind another window is not gone unseen.
+  picker.on('focus', () => {
+    pickerFocusedAt = Date.now();
+  });
+  picker.on('blur', () => {
+    if (pickerWin === picker && pickerFocusedAt && Date.now() - pickerFocusedAt > 300) closePicker();
+  });
+  picker.on('closed', () => {
+    if (pickerWin === picker) closePicker();
+  });
+  picker.loadFile(path.join(__dirname, 'picker', 'index.html'));
+}
+
+// Over the top of the main window, centred, and kept on screen.
+function placePicker(height) {
+  if (!pickerWin || pickerWin.isDestroyed() || !win || win.isDestroyed()) return;
+  const main = win.getBounds();
+  const area = screen.getDisplayMatching(main).workArea;
+  const clamp = (value, low, high) => Math.min(Math.max(value, low), high);
+  const x = clamp(Math.round(main.x + (main.width - PICKER_WIDTH) / 2), area.x + 8, area.x + area.width - PICKER_WIDTH - 8);
+  const y = clamp(main.y + TITLEBAR_H + 12, area.y + 8, area.y + area.height - height - 8);
+  pickerWin.setPosition(x, y, false);
+}
+
+// ---------------------------------------------------------------------------
+// Default mail app (Windows)
+// ---------------------------------------------------------------------------
+
+// reg.exe straight from Windows, whatever the PATH says.
+const reg = (args) =>
+  new Promise((resolve) => {
+    const exe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
+    execFile(exe, [...args, '/reg:64'], { windowsHide: true, timeout: 10000 }, (err, stdout, stderr) => {
+      resolve({ ok: !err, text: String(stdout || '') + String(stderr || '') });
+    });
+  });
+
+// Writes every entry ([key, value name, data]); the first failure is returned.
+async function writeRegistryEntries(entries) {
+  for (const [key, value, data] of entries) {
+    const args = ['add', 'HKCU\\' + key, '/f'];
+    if (value) args.push('/v', value);
+    args.push('/t', typeof data === 'number' ? 'REG_DWORD' : 'REG_SZ', '/d', String(data));
+    const result = await reg(args);
+    if (!result.ok) return `${key}: ${result.text.trim()}`;
+  }
+  return null;
+}
+
+// Puts Minimail on Windows' list of mail apps (src/mailclient.js has the
+// keys): the first time an installed build runs, and again after an update,
+// which a stamp keeps track of. Nothing here makes it the default — Windows
+// guards that choice — only able to be chosen.
+let registering = null; // the attempt in progress
+function registerMailClient() {
+  if (process.platform !== 'win32' || !app.isPackaged || DIAGNOSTIC) return Promise.resolve(false);
+  if (!registering) {
+    registering = (async () => {
+      const stamp = `${app.getVersion()}|${process.execPath}`;
+      const done = await reg(['query', `HKCU\\${CLIENT_KEY}\\InstallInfo`, '/v', 'Build']);
+      if (done.ok && done.text.includes(stamp)) return true;
+      const entries = mailClientEntries({ exe: process.execPath, description: 'One window for all your web mail' });
+      const failure = await writeRegistryEntries([...entries, [`${CLIENT_KEY}\\InstallInfo`, 'Build', stamp]]);
+      registering = null; // an attempt that failed is tried again next time
+      if (failure) log('[mail] could not register as a mail app —', failure);
+      else trace('mail app', 'registered with Windows');
+      return !failure;
+    })();
+  }
+  return registering;
+}
+
+async function mailStatus() {
+  if (process.platform !== 'win32') return { supported: false };
+  // An unpacked run (development, the tests) must not touch the real registration.
+  if (!app.isPackaged) return { supported: true, registered: false, dev: true };
+  const registered = await registerMailClient();
+  return { supported: true, registered, default: registered && app.isDefaultProtocolClient('mailto') };
+}
+
+// Opens Windows' own Settings on the page that makes this app the default.
+async function makeDefaultMailApp() {
+  if (process.platform !== 'win32' || !app.isPackaged) return false;
+  if (!(await registerMailClient())) return false;
+  return await openInBrowser(`ms-settings:defaultapps?registeredAppUser=${APP_NAME}`).then(
+    () => true,
+    () => false,
+  );
+}
+
 // A page that is loaded only to be read (a check, see "dozing") belongs to
 // nobody: it is not in the window, and it may not put anything on screen.
 const isCheckPage = (wc) => {
@@ -1255,17 +1469,26 @@ const isCheckPage = (wc) => {
   return false;
 };
 
-// mailto: links open a compose window in the account they were clicked in.
-function openMailTo(mailtoUrl, wc) {
-  const id = wc ? accountIdFor(wc) : settings.activeId;
+// Windows a compose link was opened in. They start out empty, so they must not
+// be swept up with the empty popups a page leaves behind (see closeIfEmptyPopup).
+const composeWindows = new WeakSet();
+
+// mailto: links open a compose window. Clicked inside a mail page, it is that
+// page's account; from outside the app, the account is the picker's choice
+// (mailToFromOutside) or `accountId`.
+function openMailTo(mailtoUrl, wc, accountId = null) {
+  const id = accountId || (wc ? accountIdFor(wc) : settings.activeId);
   const acct = accountRecord(id);
-  if (!acct || removingAccounts.has(id)) return;
+  if (!acct || removingAccounts.has(id)) return trace('mailto', 'no account', String(id));
   const provider = providerOf(id);
   const rec = views.get(id);
   const slot = provider.mailboxFromUrl?.(wc?.getURL()) ?? mailboxSlot(id);
   const composeFor = (host) => provider.compose?.(mailtoUrl, host, slot);
   const compose = composeFor(hostOf(wc?.getURL()) || rec?.host);
-  if (!compose || classifyUrl(compose, provider) !== 'app') return focusApp(id);
+  if (!compose || classifyUrl(compose, provider) !== 'app') {
+    trace('mailto', id, 'this service has no compose link');
+    return focusApp(id);
+  }
 
   const popup = new BrowserWindow({
     width: 640,
@@ -1277,10 +1500,15 @@ function openMailTo(mailtoUrl, wc) {
     webPreferences: { session: sessionFor(id) },
   });
   popup.setMenu(null);
-  popup.once('ready-to-show', () => popup.show());
+  composeWindows.add(popup.webContents);
+  popup.once('ready-to-show', () => (DIAGNOSTIC ? popup.showInactive() : popup.show()));
   const signedIn = provider.feed ? !!rec && rec.feedState === 'ok' : !!rec && rec.signedIn;
+  trace('mailto', id, signedIn ? 'compose' : 'sign-in first', String(mailtoUrl).slice(0, 120));
   debug('[mailto]', id, signedIn ? 'opening compose' : 'opening sign-in');
-  if (signedIn) return popup.loadURL(compose).catch(() => {});
+  // A service whose compose link is safe to open cold (composeCold) is opened
+  // directly unless the session is known to be signed out.
+  const onSignInPage = !!(rec && rec.view && rec.host && !provider.mailHosts.includes(rec.host));
+  if (signedIn || (provider.composeCold && !onSignInPage)) return popup.loadURL(compose).catch(() => {});
 
   // Not signed in (or unknown). Loading the compose link cold gets thrown out
   // to a marketing page, so open the service, let the user sign in, and load
@@ -1299,14 +1527,41 @@ function openMailTo(mailtoUrl, wc) {
   popup.loadURL(provider.startForMailbox?.(slot) || provider.start).catch(() => {});
 }
 
+// When a person last clicked or typed in a page. Nothing says whether a
+// navigation was their doing; input just before it is a good sign (Chromium
+// keeps a click "active" for about five seconds as well).
+const lastInput = new WeakMap(); // web contents -> when the last key or mouse input reached the page
+const guestInfo = new WeakMap(); // a popup's web contents -> { openedAt, byUser }
+const INPUT_FRESH_MS = 5000;
+const POPUP_FRESH_MS = 15000;
+const recentlyUsed = (wc) => Date.now() - (lastInput.get(wc) || 0) < INPUT_FRESH_MS;
+const userInitiated = (wc) => {
+  if (recentlyUsed(wc)) return true;
+  const guest = guestInfo.get(wc);
+  return !!guest && guest.byUser && Date.now() - guest.openedAt < POPUP_FRESH_MS;
+};
+
+// A popup that was opened for an address we then sent elsewhere — to the
+// browser, to a compose window — has nothing left to show: close it, unless
+// its page gets something to show in the meantime. One that already shows a
+// page keeps it.
+function closeIfEmptyPopup(wc) {
+  const popup = wc && !wc.isDestroyed() ? BrowserWindow.fromWebContents(wc) : null;
+  if (!popup || popup === win || popup === settingsWin || popup === pickerWin || composeWindows.has(wc)) return;
+  setTimeout(() => {
+    if (!popup.isDestroyed() && isBlankUrl(popup.webContents.getURL())) popup.close();
+  }, 300);
+}
+
 function wireNavigation(wc) {
-  const isAppChrome = () => wc === (win && win.webContents) || wc === (settingsWin && settingsWin.webContents);
+  const isAppChrome = () => wc === (win && win.webContents) || wc === (settingsWin && settingsWin.webContents) || wc === (pickerWin && pickerWin.webContents);
 
   wc.setWindowOpenHandler(({ url, disposition }) => {
     const provider = providerForWebContents(wc);
     if (isAppChrome() || !provider || isCheckPage(wc)) return { action: 'deny' };
     const target = unwrapGoogleRedirect(url);
     const kind = classifyUrl(target, provider);
+    trace('window.open', kind, url);
     if (kind === 'blocked') return { action: 'deny' };
     if (kind === 'mailto') {
       openMailTo(target, wc);
@@ -1326,31 +1581,43 @@ function wireNavigation(wc) {
   wc.on('will-navigate', (e, url) => {
     const provider = providerForWebContents(wc);
     if (isAppChrome() || !provider) {
-      e.preventDefault(); // the shell and settings never leave their local page
+      e.preventDefault(); // the shell, Settings and the picker never leave their local page
       return;
     }
     const target = unwrapGoogleRedirect(url);
     const kind = classifyUrl(target, provider);
     if (kind === 'app' || kind === 'blank') return;
     e.preventDefault();
+    trace('navigate', kind, url);
     if (isCheckPage(wc)) return;
-    if (kind === 'download') wc.downloadURL(target); // save the file instead of replacing the page
-    else if (kind === 'mailto') openMailTo(target, wc);
+    if (kind === 'download') return wc.downloadURL(target); // save the file instead of replacing the page
+    if (kind === 'mailto') openMailTo(target, wc);
     else if (kind === 'external') openExternally(target);
+    closeIfEmptyPopup(wc); // whatever this window was opened for now happens elsewhere
   });
 
   wc.on('will-redirect', (e) => {
     if (!e.isMainFrame) return;
     const provider = providerForWebContents(wc);
     if (isAppChrome() || !provider) return e.preventDefault();
-    const kind = classifyUrl(e.url, provider);
+    const target = unwrapGoogleRedirect(e.url);
+    const kind = classifyUrl(target, provider);
     if (kind === 'app') return;
     e.preventDefault();
-    if (kind === 'download' && !isCheckPage(wc)) wc.downloadURL(e.url);
+    if (isCheckPage(wc)) return;
+    // A redirect that follows a click is part of the click. One a page starts
+    // on its own (a signed-out session bounced to a marketing site) stays stopped.
+    const clicked = userInitiated(wc);
+    trace('redirect', kind, clicked ? 'after input' : 'not asked for', e.url);
+    if (kind === 'download') return wc.downloadURL(e.url);
+    if (clicked && kind === 'external') openExternally(target);
+    else if (clicked && kind === 'mailto') openMailTo(target, wc);
+    closeIfEmptyPopup(wc);
   });
 
   wc.on('did-create-window', (popup, details) => {
     popup.setMenu(null); // popups would otherwise carry Electron's default menu behind Alt
+    guestInfo.set(popup.webContents, { openedAt: Date.now(), byUser: recentlyUsed(wc) });
     const provider = providerForWebContents(wc);
     if (!provider || classifyUrl(details.url, provider) !== 'download') return;
     downloadShells.add(popup);
@@ -1448,8 +1715,8 @@ function handleKey(event, input, wc) {
       toggleSidebar();
       event.preventDefault();
     }
-  } else if (wc === (settingsWin && settingsWin.webContents)) {
-    return; // Ctrl+R and the like do nothing in Settings: the account behind it is not what is being looked at
+  } else if (wc === (settingsWin && settingsWin.webContents) || wc === (pickerWin && pickerWin.webContents)) {
+    return; // Ctrl+R and the like do nothing in Settings or the picker: the account behind it is not what is being looked at
   } else if (input.key === 'F5' || (ctrl && !input.shift && key === 'r')) {
     // Reload what the user is actually looking at: the focused mail window if
     // so, otherwise the active account (the shortcut was pressed in our chrome).
@@ -1529,6 +1796,13 @@ function openSettings() {
     await fitSettings();
     if (settingsWin && !settingsWin.isDestroyed()) (DIAGNOSTIC ? settingsWin.showInactive() : settingsWin.show());
   });
+  // Back from Windows' own Settings, where the default mail app is chosen: the answer may have changed.
+  settingsWin.on('focus', () => {
+    const target = settingsWin;
+    mailStatus().then((status) => {
+      if (settingsWin === target && target && !target.isDestroyed()) target.webContents.send('mail:status', status);
+    });
+  });
   settingsWin.on('closed', () => {
     settingsWin = null;
   });
@@ -1552,8 +1826,13 @@ async function fitSettings() {
 
 const SHELL_URL = pathToFileURL(path.join(__dirname, 'shell', 'index.html')).href;
 const SETTINGS_URL = pathToFileURL(path.join(__dirname, 'settings', 'index.html')).href;
+const PICKER_URL = pathToFileURL(path.join(__dirname, 'picker', 'index.html')).href;
 const trusted = (e) => {
-  const url = e.sender === win?.webContents ? SHELL_URL : e.sender === settingsWin?.webContents ? SETTINGS_URL : null;
+  const url =
+    e.sender === win?.webContents ? SHELL_URL
+    : e.sender === settingsWin?.webContents ? SETTINGS_URL
+    : e.sender === pickerWin?.webContents ? PICKER_URL
+    : null;
   const frame = e.senderFrame;
   return !!url && !!frame && frame === e.sender.mainFrame && frame.url === url;
 };
@@ -1632,6 +1911,27 @@ ipcHandle('prefs:set', (p) => setPref(String(p.key), p.value));
 ipcHandle('mute:set', (until) => setMute(until));
 ipcHandle('account:set-pref', (p) => setAccountPref(String(p.id), String(p.key), p.value));
 ipcHandle('app:version', () => app.getVersion());
+// The "Send email from" picker: what it is asking about, and its answer.
+ipcHandle('picker:open', () => (pickerWin && !pickerWin.isDestroyed() && pickerMailTo ? { to: pickerMailTo, accounts: pickerAccounts() } : null));
+ipcOn('picker:pick', (p) => {
+  const mailto = pickerMailTo;
+  const acct = p && accountRecord(String(p.id));
+  if (!pickerWin || pickerWin.isDestroyed() || typeof mailto !== 'string' || !acct) return;
+  if (p.always === true) setComposeFrom(acct.id);
+  trace('mailto', acct.id, p.always === true ? 'picked, and remembered' : 'picked');
+  closePicker(); // first, so the compose window is what gets the focus
+  openMailTo(mailto, null, acct.id);
+});
+ipcOn('picker:cancel', closePicker);
+ipcHandle('compose:set-from', (id) => setComposeFrom(id ? String(id) : null));
+// Windows' default mail app.
+ipcHandle('mail:status', mailStatus);
+ipcHandle('mail:make-default', makeDefaultMailApp);
+// The last few hundred link and download steps, as text, for a bug report.
+ipcHandle('diag:copy-activity', () => {
+  clipboard.writeText(activity.join('\n'));
+  return activity.length;
+});
 ipcHandle('shell:open-file', (p) => shell.openPath(String(p)));
 ipcHandle('shell:show-item', (p) => {
   shell.showItemInFolder(String(p));
@@ -1653,8 +1953,12 @@ ipcHandle('downloads:last', () => {
 app.on('web-contents-created', (_e, wc) => {
   wireNavigation(wc);
   wc.on('context-menu', (_e, params) => showContextMenu(wc, params));
-  wc.on('before-input-event', (event, input) => handleKey(event, input, wc));
+  wc.on('before-input-event', (event, input) => {
+    if (!input.isAutoRepeat) lastInput.set(wc, Date.now());
+    handleKey(event, input, wc);
+  });
   wc.on('before-mouse-event', (_e, mouse) => {
+    if (mouse.type !== 'mouseMove') lastInput.set(wc, Date.now());
     if (mouse.type === 'mouseUp') setTimeout(() => refreshEditableFocus(wc), 150); // focus follows the click
   });
   if (DIAGNOSTIC === '--autotest' || DIAGNOSTIC === '--experiment') {
@@ -1675,20 +1979,20 @@ if (!app.requestSingleInstanceLock()) {
     if (DIAGNOSTIC) return;
     focusApp();
     const mailto = argWithMailTo(argv);
-    if (mailto) openMailTo(mailto);
+    if (mailto) mailToFromOutside(mailto);
   });
   app.whenReady().then(() => {
     app.setAppUserModelId(APP_ID);
     loadSettings(); // before anything below: they decide what the login item should be
     armMuteExpiry(); // a mute set before this launch may run out while the app is open
     if (app.isPackaged && !DIAGNOSTIC) {
-      app.setAsDefaultProtocolClient('mailto');
+      registerMailClient().catch(() => {}); // Windows lists Minimail among its mail apps from now on
       app.setLoginItemSettings({ openAtLogin: !!settings.launchOnStartup });
     }
     createWindow();
     if (DIAGNOSTIC !== '--bench') startAccounts(); // the measurement rig loads accounts on its own timetable
     const mailto = argWithMailTo(process.argv);
-    if (mailto && !DIAGNOSTIC) setTimeout(() => openMailTo(mailto), 4000);
+    if (mailto && !DIAGNOSTIC) setTimeout(() => mailToFromOutside(mailto), 4000); // once the window has had time to come up
     if (DIAGNOSTIC) {
       const target = {
         get win() {
@@ -1697,9 +2001,18 @@ if (!app.requestSingleInstanceLock()) {
         get settingsWin() {
           return settingsWin;
         },
+        get pickerWin() {
+          return pickerWin;
+        },
         views,
         settings,
         PROVIDERS,
+        mailToFromOutside,
+        setComposeFrom,
+        mailStatus,
+        writeRegistryEntries,
+        reg,
+        activity,
         addAccount,
         ensureRecord,
         wakeView,

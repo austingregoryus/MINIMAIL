@@ -20,6 +20,7 @@ function composeQuery(mailto) {
 
 const OUTLOOK_MAIL = ['outlook.live.com', 'outlook.office.com', 'outlook.office365.com'];
 const MICROSOFT_LOGIN = ['login.live.com', 'login.microsoftonline.com', 'login.microsoft.com'];
+const PROTON_MAIL_HOSTS = ['mail.proton.me', 'mail.protonmail.com'];
 // The consent hop every Yahoo and AOL sign-in goes through.
 const YAHOO_LOGIN = (login) => [login, `api.${login}`, 'guce.yahoo.com', 'consent.yahoo.com'];
 
@@ -129,12 +130,20 @@ const PROVIDERS = {
     name: 'Proton Mail',
     color: '#6d4aff',
     start: 'https://mail.proton.me/',
-    mailHosts: ['mail.proton.me', 'mail.protonmail.com'],
-    hosts: ['mail.proton.me', 'mail.protonmail.com', 'account.proton.me', 'account.protonmail.com'],
+    mailHosts: PROTON_MAIL_HOSTS,
+    hosts: [...PROTON_MAIL_HOSTS, 'account.proton.me', 'account.protonmail.com'],
     // The one title format known from the service's own source rather than
     // from a signed-in page. Needs Proton's "Show unread count in favicon"
     // setting left off, or the count disappears from the title.
     inbox: parseProtonTitle,
+    // Proton Mail takes an email link in its address: #mailto=<the link>, which
+    // is what it registers as a browser's own mailto handler (useMailtoHash in
+    // its source). Read from the source, not yet tried on a signed-in account.
+    compose: (mailto, host) =>
+      parseMailTo(mailto) ? `https://${PROTON_MAIL_HOSTS.includes(host) ? host : 'mail.proton.me'}/inbox/#mailto=${encodeURIComponent(mailto)}` : null,
+    // Opening that link in a session that is signed out lands on the sign-in
+    // page, so it may be opened before the app knows whether it is signed in.
+    composeCold: true,
   },
 };
 
@@ -171,7 +180,9 @@ function classifyUrl(url, provider = PROVIDERS.gmail) {
   if (!u) return 'blocked';
   const host = u.hostname.toLowerCase();
   const under = (suffix) => host === suffix || host.endsWith('.' + suffix);
-  const trustedTransport = (u.protocol === 'https:' && !u.port) || u.origin === provider.testOrigin;
+  // testOrigin is the test lab's stand-in for https: one http origin, or several.
+  const labOrigins = [].concat(provider.testOrigin || []);
+  const trustedTransport = (u.protocol === 'https:' && !u.port) || labOrigins.includes(u.origin);
   if (trustedTransport && (provider.hosts || []).includes(host)) return 'app';
   if (trustedTransport && (provider.downloadSuffixes || []).some(under)) return 'download';
   return 'external';

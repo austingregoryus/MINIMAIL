@@ -136,10 +136,9 @@ test('compose: Yahoo Mail', () => {
   assert.equal(PROVIDERS.yahoo.compose('not a mailto'), null);
 });
 
-test('compose: Gmail, and the providers without a compose link', () => {
+test('compose: Gmail, and the one provider without a compose link', () => {
   assert.equal(PROVIDERS.gmail.compose('mailto:a@b.com?subject=Hi'), 'https://mail.google.com/mail/u/0/?view=cm&fs=1&tf=1&to=a%40b.com&su=Hi');
-  assert.equal(PROVIDERS.aol.compose, undefined); // these just switch to the account
-  assert.equal(PROVIDERS.proton.compose, undefined);
+  assert.equal(PROVIDERS.aol.compose, undefined); // it just switches to the account
 });
 
 test('each provider parses the unread count out of its own titles', () => {
@@ -174,4 +173,18 @@ test('accountColor: known address, provider colour, and siblings told apart', ()
   assert.notEqual(second, third);
   assert.notEqual(accountColor('Yahoo Mail', 'yahoo', 0), first);
   assert.notEqual(accountColor('New account', 'proton', 0), accountColor('New account', 'gmail', 0));
+});
+
+test('compose: Proton Mail takes the whole email link in its address, on the account\u2019s own mail host', () => {
+  const { compose, composeCold } = PROVIDERS.proton;
+  const url = new URL(compose('mailto:a@b.com?subject=Hi there&body=Two words'));
+  assert.equal(url.origin, 'https://mail.proton.me');
+  assert.equal(url.pathname, '/inbox/');
+  // What Proton's own mailto handler reads back (useMailtoHash, in its source).
+  assert.equal(decodeURIComponent(url.hash.slice('#mailto='.length)), 'mailto:a@b.com?subject=Hi there&body=Two words');
+  assert.equal(new URL(compose('mailto:a@b.com', 'mail.protonmail.com')).host, 'mail.protonmail.com');
+  assert.equal(new URL(compose('mailto:a@b.com', 'account.proton.me')).host, 'mail.proton.me'); // a sign-in host is no place to compose
+  assert.equal(compose('https://not-an-email-link.example/'), null);
+  assert.equal(classifyUrl(url.href, PROVIDERS.proton), 'app');
+  assert.equal(composeCold, true); // signed out, it lands on the sign-in page: no need to wait for the app to know
 });

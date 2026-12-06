@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:">
+<title>Send email</title>
+<link rel="stylesheet" href="picker.css">
+</head>
+<body>
+<header id="head">
+  <div class="title">Send email from</div>
+  <div id="to"></div>
+</header>
+<div id="accounts" role="list" aria-label="Send from"></div>
+<footer>
+  <label><input type="checkbox" id="always"> Always use this account</label>
+  <button id="cancel" type="button">Cancel</button>
+</footer>
+<script src="picker.js"></script>
+</body>
+</html>

@@ -27,6 +27,7 @@ const path = require('node:path');
 const { app, BrowserWindow, session, nativeImage } = require('electron');
 const { createRiseTracker, parseWebmailTitle, parseProtonTitle } = require('./parsers');
 const { composeQuery } = require('./providers');
+const { mailClientEntries } = require('./mailclient');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const RUN_LIMIT_MINUTES = 6;
@@ -151,6 +152,14 @@ async function setupLab(target) {
       },
     },
     localbare: { ...shared, id: 'localbare', name: 'Local test service, no compose link', short: 'Local', start: lab.url('start') },
+    // One whose compose link is safe to open before the app knows whether it is signed in, like Proton Mail's.
+    localcold: {
+      ...shared, id: 'localcold', name: 'Local test service, cold compose', short: 'Local', start: lab.url('start'), composeCold: true,
+      compose: (mailto) => {
+        const query = composeQuery(mailto);
+        return query === null ? null : lab.url('compose', '?' + query);
+      },
+    },
     // The lab page, read with Proton Mail's title parser.
     localproton: { ...shared, id: 'localproton', name: 'Local test service, Proton Mail titles', short: 'Local', start: lab.url('start'), inbox: parseProtonTitle },
     localfeed: { ...shared, id: 'localfeed', name: 'Local test service with a feed', short: 'Local', start: lab.url('start'), feed: { url: lab.url('feed'), cookiesFor: lab.base } },
@@ -169,7 +178,7 @@ function enforceOffline() {
     if (guarded.has(ses)) return;
     guarded.add(ses);
     ses.webRequest.onBeforeRequest((details, callback) => {
-      if (/^(https?:\/\/127\.0\.0\.1(?::\d+)?\/|file:|data:|blob:|about:|devtools:)/i.test(details.url)) return callback({});
+      if (/^(https?:\/\/127\.0\.0\.[12](?::\d+)?\/|file:|data:|blob:|about:|devtools:)/i.test(details.url)) return callback({});
       offMachine.push(details.url.slice(0, 120));
       callback({ cancel: true });
     });
@@ -379,8 +388,18 @@ async function experiment(target) {
       for (let i = 0; i < ms / 100 && !condition(); i++) await sleep(100);
       return condition();
     };
+    // A page loaded only to be read is closed the moment its check ends, and
+    // under load that can be before it answers a script — which then never
+    // comes back. So a script sent to one of those pages is given longer than
+    // any check may last, and a page that was lost says so, instead of
+    // leaving the run waiting until its time is up.
+    const toCheckPage = (wc, code) =>
+      Promise.race([
+        wc.executeJavaScript(code),
+        sleep(10000).then(() => { throw new Error(`the page closed before it could answer: ${code.slice(0, 60)}`); }),
+      ]);
     const setTitle = async (wc, title) => {
-      await wc.executeJavaScript(`document.title = ${JSON.stringify(title)}`);
+      await toCheckPage(wc, `document.title = ${JSON.stringify(title)}`);
       await sleep(350);
     };
     const closeExtras = async () => {
@@ -441,6 +460,40 @@ async function experiment(target) {
     await wc.loadURL(lab.url('redirect-away')).catch(() => {});
     check('an off-provider server redirect is blocked without launching the browser', wc.getURL() === lab.url('inbox') && opened.length === 1);
     check('a link inside the service stays in the account view', wc.getURL().endsWith('/inbox'), wc.getURL());
+
+    // Empty windows a page opened for an address that then went to the browser
+    // must not linger; a redirect that follows a click is part of the click.
+    // (The page never sees a synthetic mouse press, but the app's input tracking does.)
+    const press = () => {
+      wc.sendInputEvent({ type: 'mouseDown', x: 300, y: 300, button: 'left', clickCount: 1 });
+      wc.sendInputEvent({ type: 'mouseUp', x: 300, y: 300, button: 'left', clickCount: 1 });
+    };
+    const popups = () => BrowserWindow.getAllWindows().length - 1;
+    await wc.executeJavaScript("window.open('about:blank').location.href = 'https://outside.example.test/from-popup'");
+    await sleep(1500);
+    check('an empty window opened for an outside link is closed once the link is in the browser', opened.includes('https://outside.example.test/from-popup') && popups() === 0, windowList().join(' | '));
+    await wc.executeJavaScript("!!window.open('about:blank')");
+    await sleep(1200);
+    check('\u2026while an empty window nothing was done with is left alone', popups() === 1, windowList().join(' | '));
+    await closeExtras();
+
+    press();
+    await wc.executeJavaScript('!!window.open(' + JSON.stringify(lab.url('redirect-away')) + ')'); // a boolean: a window object cannot come back
+    await sleep(1500);
+    check('a popup that bounces to an outside page after a click goes to the browser, and closes', opened.filter((u) => u === 'https://outside.example.test/redirect').length === 1 && popups() === 0, windowList().join(' | '));
+    press();
+    await wc.executeJavaScript('(() => { const a = document.createElement("a"); a.href = ' + JSON.stringify(lab.url('redirect-away')) + '; document.body.appendChild(a); a.click(); return 1; })()');
+    await sleep(1000);
+    check('\u2026and so does a link in the page itself', opened.filter((u) => u === 'https://outside.example.test/redirect').length === 2 && wc.getURL().endsWith('/inbox'), wc.getURL() + ' | opened: ' + opened.join(', '));
+
+    // --- a compose opened in the page is noted, with what the page offers to pop it out --------
+    const beforeCompose = target.activity.length;
+    await wc.executeJavaScript("(() => { const b = document.createElement('button'); b.id = 'pop-lab'; b.setAttribute('data-tooltip', 'Pop-out draft'); b.textContent = 'x'; b.style.cssText = 'position:fixed;left:400px;top:400px'; document.body.appendChild(b); location.hash = '#inbox?compose=lab-draft'; return 1; })()");
+    await sleep(1500);
+    const composeLines = target.activity.slice(beforeCompose).map((line) => line.replace(/^\S+ /, '')).filter((line) => line.startsWith('compose '));
+    check('a compose opened in the page is noted, with the controls the page offers to pop it out', composeLines.length === 2 && composeLines[0].includes('compose=lab-draft') && composeLines[1].includes('Pop-out draft <button'), JSON.stringify(composeLines));
+    await wc.executeJavaScript("document.getElementById('pop-lab').remove(); history.replaceState(null, '', location.pathname); 1"); // back to the address it had
+    await sleep(500);
 
     // --- unread count and new mail from the page title (Outlook, Yahoo, Proton) --------------
     const rec = target.views.get(id);
@@ -576,6 +629,78 @@ async function experiment(target) {
     await sleep(900);
     check('a service without a compose link just switches to the account', BrowserWindow.getAllWindows().length === windows && target.settings.activeId === bare);
 
+    const cold = await add('localcold');
+    await sleep(1200); // its own start page is in and done
+    const since = Date.now();
+    const starts = () => lab.hits.filter((h) => h.path === '/start' && h.at > since).length;
+    const beforeCold = { composes: composeHits().length };
+    target.openMailTo('mailto:cold@example.com?subject=Direct', null, cold);
+    await sleep(2500);
+    check('a service whose compose link is safe to open cold gets it in one go, with no detour through its start page', composeHits().length === beforeCold.composes + 1 && composeHits()[beforeCold.composes].includes('to=cold%40example.com') && starts() === 0, composeHits().slice(-1) + ' | start pages: ' + starts());
+    await closeExtras();
+
+    // --- an email link from outside the app: which account sends? ---------------------------
+    const pickerIsUp = () => BrowserWindow.getAllWindows().find((w) => w === target.pickerWin);
+    const waitPicker = async () => {
+      for (let i = 0; i < 40 && !(pickerIsUp() && target.pickerWin.isVisible()); i++) await sleep(100);
+      await sleep(500);
+      return pickerIsUp();
+    };
+    const sessionOf = (accountId) => session.fromPartition('persist:' + accountId);
+    const expected = target.settings.accounts.map((a) => (/@/.test(a.label || '') ? a.label + ' | badge' : 'Local | none'));
+    target.mailToFromOutside('mailto:picker@example.com?subject=Which');
+    const picker = await waitPicker();
+    const main = target.win.getBounds();
+    const box = picker ? picker.getBounds() : null;
+    check('with several accounts, an email link from outside opens the picker over the window', !!picker && picker.getParentWindow() === target.win, picker ? '' : 'no picker window');
+    check(
+      '…centred, just under the window\u2019s title bar, and inside the window',
+      !!picker && Math.abs(box.x + box.width / 2 - (main.x + main.width / 2)) < 4 && box.y - main.y >= 30 && box.y - main.y <= 70 && box.y + box.height <= main.y + main.height,
+      box ? 'picker ' + JSON.stringify(box) + ' main ' + JSON.stringify(main) : '',
+    );
+    const pickerRows = picker ? await picker.webContents.executeJavaScript('[...document.querySelectorAll(".acct")].map((b) => b.querySelector(".label").textContent + " | " + (b.querySelector(".provider") ? "badge" : "none"))') : null;
+    check('…listing every account in the sidebar\u2019s order', JSON.stringify(pickerRows) === JSON.stringify(expected), JSON.stringify(pickerRows));
+    check('…and saying who the email is for', picker && (await picker.webContents.executeJavaScript('document.getElementById("to").textContent')) === 'To picker@example.com');
+    check('…without opening anything yet', composeHits().length === beforeCold.composes + 1, composeHits().slice(-1).join(' | '));
+    const beforePick = composeHits().length;
+    const chosen = target.settings.accounts[0].id; // the second account in the list is the one whose service cannot compose
+    await picker.webContents.executeJavaScript('document.querySelectorAll(".acct")[0].click()');
+    await sleep(2500);
+    const composeWindow = BrowserWindow.getAllWindows().find((w) => w !== target.win && w.webContents.session === sessionOf(chosen));
+    check('choosing an account opens a compose in that account', composeWindow && composeHits().length === beforePick + 1 && composeHits()[beforePick].includes('to=picker%40example.com'), composeHits().slice(-1).join(' | ') + ' | ' + windowList().join(' | '));
+    check('…and the picker is gone', !pickerIsUp() && picker.isDestroyed());
+    check('…and one choice is not remembered', !target.settings.composeFrom);
+    await closeExtras();
+
+    target.mailToFromOutside('mailto:picker@example.com?subject=Remember');
+    const picker2 = await waitPicker();
+    if (picker2) await picker2.webContents.executeJavaScript('document.getElementById("always").click(); document.querySelectorAll(".acct")[0].click()');
+    await sleep(2500);
+    check('\u2026unless "always" was ticked: that account is remembered', target.settings.composeFrom === chosen && (await target.win.webContents.executeJavaScript('window.minimail.getPrefs()')).composeFrom === chosen, String(target.settings.composeFrom));
+    await closeExtras();
+
+    const beforeRemembered = composeHits().length;
+    target.mailToFromOutside('mailto:picker@example.com?subject=Third');
+    await sleep(2500);
+    check('with an account remembered, the picker is skipped', !pickerIsUp() && composeHits().length === beforeRemembered + 1 && composeHits()[beforeRemembered].includes('subject=Third'));
+    await closeExtras();
+    check('Settings can go back to asking each time', target.setComposeFrom(null) === null);
+
+    target.mailToFromOutside('mailto:picker@example.com?subject=Dismiss');
+    const picker3 = await waitPicker();
+    if (picker3) await picker3.webContents.executeJavaScript('document.getElementById("cancel").click()');
+    await sleep(700);
+    check('cancel closes the picker without opening anything', !!picker3 && picker3.isDestroyed() && !pickerIsUp() && composeHits().length === beforeRemembered + 1, windowList().join(' | '));
+
+    const allAccounts = target.settings.accounts;
+    target.settings.accounts = allAccounts.slice(0, 1); // as if only one account existed
+    const beforeOnly = composeHits().length;
+    target.mailToFromOutside('mailto:only@example.com');
+    await sleep(2500);
+    check('with a single account there is nothing to pick: it opens straight away', !pickerIsUp() && composeHits().length === beforeOnly + 1 && composeHits().at(-1).includes('to=only%40example.com'), composeHits().slice(-1).join(' | '));
+    target.settings.accounts = allAccounts;
+    await closeExtras();
+
     // --- Ctrl+Shift+B: the page's own bold / add-Bcc shortcut wherever you can type ----------
     // Focus is moved explicitly: a synthetic mouse click does not move focus in
     // a view that has been hidden and shown again by account switching (a real
@@ -686,11 +811,12 @@ async function experiment(target) {
     const listed = await account(protonId);
     check('…then comes back out of sight to look for new mail', protonRec().checking && !!midCheck && !inWindow(midCheck), JSON.stringify(listed));
     check('…counting as unloaded the while (there is nothing to click away from)', listed.asleep === true && listed.loading === false, JSON.stringify(listed));
-    await midCheck.webContents.executeJavaScript('blankPopup()'); // nobody is looking at this page: it may not put a window on screen
-    await midCheck.webContents.executeJavaScript("location.href = 'https://outside.example.test/check'");
+    const openedBefore = opened.length;
+    await toCheckPage(midCheck.webContents, 'blankPopup()'); // nobody is looking at this page: it may not put a window on screen
+    await toCheckPage(midCheck.webContents, "location.href = 'https://outside.example.test/check'");
     await sleep(900);
     check('…and it may not open windows of its own', BrowserWindow.getAllWindows().length === 1, windowList().join(' | '));
-    check('…and it may not open the browser either', opened.length === 1);
+    check('…and it may not open the browser either', opened.length === openedBefore, opened.slice(openedBefore).join(', '));
     const beforeCheck = toastsFor(protonId).length;
     await setTitle(midCheck.webContents, '(5) Inbox | someone@proton.me | Proton Mail');
     const sawRise = () => toastsFor(protonId).length > beforeCheck && JSON.stringify(toastsFor(protonId).slice(beforeCheck)) === JSON.stringify(['5 new messages']);
@@ -835,7 +961,20 @@ async function experiment(target) {
     await sleep(600);
     for (const key of Object.keys(timings)) delete process.env[key];
     check('no hidden windows are left behind', BrowserWindow.getAllWindows().every((w) => w.isVisible()), windowList().join(' | '));
-    check('nothing was sent to a browser but the one external link', opened.length === 1, opened.join(', '));
+    check('nothing was sent to a browser but the four outside links', opened.length === 4, opened.join(', '));
+
+    // --- registered with Windows as a mail app (under a scratch key, removed again) -----------
+    if (process.platform === 'win32') {
+      const scratch = 'Software\\minimail-test-' + process.pid;
+      const entries = mailClientEntries({ exe: 'C:\\Program Files\\Minimail\\Minimail.exe', description: 'test', root: scratch });
+      const failure = await target.writeRegistryEntries(entries);
+      const last = (text) => text.trim().split(/\r?\n/).filter((line) => line.trim()).at(-1);
+      const read = await target.reg(['query', 'HKCU\\' + scratch + '\\Software\\Clients\\Mail\\Minimail\\Capabilities\\UrlAssociations', '/v', 'mailto']);
+      const command = await target.reg(['query', 'HKCU\\' + scratch + '\\Software\\Classes\\mailto\\shell\\open\\command']);
+      await target.reg(['delete', 'HKCU\\' + scratch, '/f']);
+      check('the mail app registration is written as designed, and is removable', !failure && read.text.includes('Minimail.Url.mailto') && command.text.includes('Minimail.exe') && command.text.includes('%1'), (failure || '') + ' ' + (last(read.text) || '') + ' | ' + (last(command.text) || ''));
+    }
+
     check('nothing was requested from outside this machine', offMachine.length === 0, offMachine.slice(0, 4).join(' | '));
   });
 
@@ -856,12 +995,22 @@ async function shot(target) {
     target.win.webContents.send('download:done', { file: path.basename(process.env.MINIMAIL_FAKE_DL), path: process.env.MINIMAIL_FAKE_DL });
   }
   const ofSettings = process.env.SHOT === 'settings';
+  const ofPicker = process.env.SHOT === 'picker'; // the "Send email from" window, asking about one link
+  if (ofPicker) {
+    target.mailToFromOutside(process.env.SHOT_MAILTO || 'mailto:jordan@example.org?subject=Lunch%20on%20Friday');
+    for (let i = 0; i < 40 && !(target.pickerWin && target.pickerWin.isVisible()); i++) await sleep(100);
+  }
   if (ofSettings) {
     target.openSettings();
     for (let i = 0; i < 40 && !(target.settingsWin && target.settingsWin.isVisible()); i++) await sleep(100); // it is sized to its content first
   }
+  // An unpacked run cannot be the default mail app; a screenshot can still show
+  // what the installed app would say (SHOT_MAIL_STATUS=default|registered|none).
+  if (ofSettings && process.env.SHOT_MAIL_STATUS) {
+    target.settingsWin.webContents.send('mail:status', { supported: true, registered: process.env.SHOT_MAIL_STATUS !== 'none', default: process.env.SHOT_MAIL_STATUS === 'default' });
+  }
   await sleep(2500); // let any resize settle so the capture is not a torn frame
-  const w = ofSettings ? target.settingsWin : target.win;
+  const w = ofPicker ? target.pickerWin : ofSettings ? target.settingsWin : target.win;
   const metrics = await w.webContents.executeJavaScript(METRICS);
   console.log('[shot] metrics = ' + JSON.stringify(metrics));
   const out = process.env.SHOT_OUT || path.join(os.tmpdir(), ofSettings ? 'minimail-settings-shot.png' : 'minimail-shot.png');
@@ -963,6 +1112,10 @@ async function online(target) {
 }
 
 function run(flag, target) {
+  // An exception thrown inside an event listener would otherwise bring up a
+  // modal error box on the user's screen, blocking everything until it is dismissed.
+  process.on('uncaughtException', (err) => console.log('[harness] FAIL  ' + flag + ': uncaught ' + String((err && err.stack) || err).slice(0, 600)));
+  process.on('unhandledRejection', (err) => console.log('[harness] FAIL  ' + flag + ': unhandled rejection ' + String((err && err.stack) || err).slice(0, 600)));
   const task =
     flag === '--autotest' ? autotest(target)
     : flag === '--shot' ? shot(target)
