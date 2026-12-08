@@ -94,9 +94,39 @@ test('parseFeed reads the count and the newest entries', () => {
     sender: 'Ann Example',
     email: 'ann@example.com',
     subject: 'Quarterly report & "Q3" <final>',
+    link: 'https://mail.google.com/mail/feed/atom/16f5a',
   });
   assert.equal(feed.entries[1].subject, 'Café 😀 menu');
   assert.equal(feed.entries[1].sender, 'Bob');
+  assert.equal(feed.entries[1].link, ''); // no link in the entry: nothing to take
+});
+
+test('parseFeed keeps where each entry says its message is', () => {
+  const one = (id, links) => `<entry><title>A</title>${links}<id>${id}</id><name>Ann</name><email>ann@example.com</email></entry>`;
+  const feed = p.parseFeed(
+    '<feed><fullcount>3</fullcount>' +
+      one('tag:gmail.google.com,2004:255', '<link rel="alternate" href="https://mail.google.com/mail?account_id=a%40b.c&amp;message_id=255&amp;view=conv&amp;extsrc=atom" type="text/html"/>') +
+      one('tag:gmail.google.com,2004:256', "<link rel='self' href='https://mail.google.com/mail/u/0/feed/atom'/><link rel='alternate' href='https://mail.google.com/mail/u/0/?th=100&amp;view=conv&amp;extsrc=atom'/>") +
+      one('tag:gmail.google.com,2004:257', '<link rel="self" href="https://mail.google.com/mail/u/0/feed/atom"/>') +
+      '</feed>',
+  );
+  assert.deepEqual(feed.entries.map((entry) => entry.link), [
+    'https://mail.google.com/mail?account_id=a%40b.c&message_id=255&view=conv&extsrc=atom',
+    'https://mail.google.com/mail/u/0/?th=100&view=conv&extsrc=atom', // the alternate one, wherever it comes among the links
+    'https://mail.google.com/mail/u/0/feed/atom', // only a link to the feed itself: kept as it is; messageUrl decides
+  ]);
+});
+
+test('samePage: one page with another fragment, and nothing else', () => {
+  const mail = 'https://mail.google.com/mail/u/0/';
+  assert.equal(p.samePage(`${mail}#inbox`, `${mail}#inbox/ff`), true);
+  assert.equal(p.samePage(mail, `${mail}#inbox/ff`), true);
+  assert.equal(p.samePage(`${mail}#inbox/ff`, `${mail}#inbox/ff`), false); // not a move at all
+  assert.equal(p.samePage(mail, 'https://mail.google.com/mail/u/1/#inbox/ff'), false); // another mailbox
+  assert.equal(p.samePage(`${mail}?a=1`, `${mail}?a=2#x`), false);
+  assert.equal(p.samePage(mail, 'http://mail.google.com/mail/u/0/#x'), false);
+  assert.equal(p.samePage('not a url', mail), false);
+  assert.equal(p.samePage(mail, undefined), false);
 });
 
 test('parseFeed rejects anything that is not a Gmail feed', () => {
@@ -337,4 +367,91 @@ test('withNotifyDefaults: accounts saved before the switches existed keep behavi
   assert.deepEqual(p.withNotifyDefaults(undefined, { notificationsEnabled: false }), { count: true, sound: true, banner: false });
   // An account's own switch always wins over the old global one.
   assert.deepEqual(p.withNotifyDefaults({ banner: true }, legacyOff), { count: false, sound: true, banner: true });
+});
+
+test('senderPictureUrl: only the service’s own picture host is believed', () => {
+  const host = 'https://lh3.googleusercontent.com';
+  const at = (path) => host + path;
+  assert.equal(p.senderPictureUrl(at('/a-/ABC=s40-c'), host), at('/a-/ABC=s128-c')); // a larger cut of the same picture
+  assert.equal(p.senderPictureUrl(at('/a-/ABC=s80'), host), at('/a-/ABC=s128'));
+  assert.equal(p.senderPictureUrl(at('/a-/ABC=s40-c?x=1'), host), at('/a-/ABC=s128-c?x=1'));
+  assert.equal(p.senderPictureUrl(at('/a-default-/s40-c/photo.jpg'), host), at('/a-default-/s40-c/photo.jpg')); // no size asked for: as it is
+  assert.equal(p.senderPictureUrl(at('/ogw/AF2b=s32-c-mo'), host), at('/ogw/AF2b=s128-c-mo'));
+  // Anything that is not from that host, exactly: what is in that place could be put there by a message.
+  const refused = [
+    '', null, undefined, 'images/cleardot.gif', 'data:image/png;base64,AAAA', '//lh3.googleusercontent.com/a-/ABC',
+    'https://evil.test/a-/ABC=s40', 'http://lh3.googleusercontent.com/a-/ABC', 'https://lh3.googleusercontent.com.evil.test/a',
+    'https://lh3.googleusercontent.com@evil.test/a', 'https://evil.test/?u=https://lh3.googleusercontent.com/a',
+  ];
+  for (const src of refused) assert.equal(p.senderPictureUrl(src, host), null, String(src));
+  assert.equal(p.senderPictureUrl(at('/a'), undefined), null);
+  // A stand-in service on this machine is held to its own address in the same way.
+  assert.equal(p.senderPictureUrl('http://127.0.0.1:1234/picture.png', 'http://127.0.0.1:1234'), 'http://127.0.0.1:1234/picture.png');
+  assert.equal(p.senderPictureUrl('http://127.0.0.1:1235/picture.png', 'http://127.0.0.1:1234'), null);
+});
+
+test('cleanAddress: an address as feeds and pages write it, reduced to what is compared', () => {
+  assert.equal(p.cleanAddress('  Shop@Example.COM '), 'shop@example.com');
+  assert.equal(p.cleanAddress(undefined), '');
+  assert.equal(p.cleanAddress(null), '');
+  // As a feed or a page may write it: with the name around it, and as the page’s own attribute has it.
+  assert.equal(p.cleanAddress('Shop <shop@example.com>'), 'shop@example.com');
+  assert.equal(p.cleanAddress('\"eBay, Inc.\" <ebay@ebay.com>'), 'ebay@ebay.com');
+  assert.equal(p.cleanAddress('shop@example.com.'), 'shop@example.com');
+  assert.equal(p.cleanAddress('shop@example.com'), 'shop@example.com');
+});
+
+test('placeWindow: back where it was, on the screens there are now', () => {
+  const two = [{ x: 0, y: 0, width: 1920, height: 1040 }, { x: 1920, y: 0, width: 2560, height: 1400 }];
+  assert.equal(p.placeWindow(null, two), null); // nothing saved: the caller’s own default
+  assert.equal(p.placeWindow({ x: 'a', y: 0, width: 10, height: 10 }, two), null);
+  assert.equal(p.placeWindow({ x: 0, y: 0, width: 10, height: 10 }, []), null);
+  assert.deepEqual(p.placeWindow({ x: 2000, y: 100, width: 1200, height: 800, maximized: true }, two), { x: 2000, y: 100, width: 1200, height: 800, maximized: true });
+  // Hanging over an edge of the screen it is mostly on: brought back onto that screen.
+  assert.deepEqual(p.placeWindow({ x: 1500, y: 900, width: 1200, height: 800 }, two), { x: 1920, y: 600, width: 1200, height: 800, maximized: false });
+  // Saved on a screen that is no longer attached: whole, on the one there is.
+  assert.deepEqual(p.placeWindow({ x: 2000, y: 100, width: 1200, height: 800 }, [two[0]]), { x: 720, y: 100, width: 1200, height: 800, maximized: false });
+  // …the nearest one, where there are several.
+  const apart = [{ x: 0, y: 0, width: 1000, height: 1000 }, { x: 3000, y: 0, width: 1000, height: 1000 }];
+  assert.deepEqual(p.placeWindow({ x: 1500, y: 10, width: 100, height: 100 }, apart), { x: 900, y: 10, width: 100, height: 100, maximized: false });
+  // Larger than any screen: cut to fit.
+  assert.deepEqual(p.placeWindow({ x: -200, y: -100, width: 4000, height: 3000 }, [two[0]]), { x: 0, y: 0, width: 1920, height: 1040, maximized: false });
+});
+
+test('zoomStep: fixed steps with 100% among them, stopping at either end', () => {
+  assert.equal(p.zoomStep(1, 'in'), 1.1);
+  assert.equal(p.zoomStep(1.1, 'in'), 1.25);
+  assert.equal(p.zoomStep(1.5, 'out'), 1.25);
+  assert.equal(p.zoomStep(1.1, 'out'), 1);
+  assert.equal(p.zoomStep(1, 'out'), 0.9);
+  assert.equal(p.zoomStep(undefined, 'in'), 1.1); // an account with no zoom of its own is at 100%
+  assert.equal(p.zoomStep(p.ZOOM_STEPS[0], 'out'), p.ZOOM_STEPS[0]);
+  assert.equal(p.zoomStep(p.ZOOM_STEPS[p.ZOOM_STEPS.length - 1], 'in'), p.ZOOM_STEPS[p.ZOOM_STEPS.length - 1]);
+  assert.equal(p.zoomStep(1.05, 'in'), 1.1); // a size that is not a step goes on to the next one beyond it
+  assert.equal(p.zoomStep(1.05, 'out'), 1);
+  assert.equal(p.zoomStep(1.2, 'sideways'), 1.2); // not a direction: left as it is
+});
+
+test('loginItemArgs: out of sight only when asked for, and only where the window can be done away with', () => {
+  assert.deepEqual(p.loginItemArgs({ startHidden: true, closeToTray: true }), ['--hidden']);
+  assert.deepEqual(p.loginItemArgs({ startHidden: false, closeToTray: true }), []); // not asked for
+  assert.deepEqual(p.loginItemArgs({ startHidden: true, closeToTray: false }), []); // a hidden window would be a window nobody can get back to
+  assert.deepEqual(p.loginItemArgs({}), []);
+  assert.deepEqual(p.loginItemArgs(undefined), []);
+});
+
+test('cleanName: one line of at most 40 characters, or nothing', () => {
+  assert.equal(p.cleanName('  Work  '), 'Work');
+  assert.equal(p.cleanName('  Main   account\n'), 'Main account'); // runs of spaces, tabs and line breaks become one space
+  assert.equal(p.cleanName('x'.repeat(60)), 'x'.repeat(40));
+  assert.equal(Array.from(p.cleanName('😀'.repeat(45))).length, 40); // not cut in the middle of a character
+  assert.equal(p.cleanName('   '), '');
+  assert.equal(p.cleanName(''), '');
+  for (const value of [undefined, null, 7, {}, ['a']]) assert.equal(p.cleanName(value), '');
+});
+
+test('cleanColor: "#rrggbb" in lower case, or null', () => {
+  assert.equal(p.cleanColor('#F9AB00'), '#f9ab00');
+  assert.equal(p.cleanColor('#12b5cb'), '#12b5cb');
+  for (const value of ['f9ab00', '#abc', '#f9ab001', '#f9ab0g', ' #f9ab00', '#f9ab00 ', '', null, undefined, 255, {}]) assert.equal(p.cleanColor(value), null);
 });

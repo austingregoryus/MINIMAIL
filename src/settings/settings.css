@@ -1,12 +1,19 @@
 * { margin: 0; padding: 0; box-sizing: border-box; }
-html, body { background: #141519; color: #e8eaed; font-family: system-ui, 'Segoe UI', sans-serif; }
-/* Only ever seen on a display too short for the page. */
-html { scrollbar-color: #3c4043 transparent; }
-body { padding: 54px 22px 20px; }
+[hidden] { display: none !important; }
+:root { color-scheme: dark; } /* native parts, such as a list's pop-up, in dark too */
+html, body { height: 100%; background: #141519; color: #e8eaed; font-family: system-ui, 'Segoe UI', sans-serif; }
+body { display: flex; flex-direction: column; }
+
+/* The page under the title bar is what scrolls when there is more of it than
+   fits. Its scrollbar's room is kept whether or not one is showing, and on
+   both sides: the words then never re-wrap as the window is sized. */
+.page { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #3c4043 transparent; scrollbar-gutter: stable both-edges; }
+.content { padding: 12px 10px 16px; }
+main { display: flex; flex-direction: column; gap: 18px; }
 
 /* Same bar as the main window: logo, wordmark, then what this window is */
 #titlebar {
-  position: fixed; top: 0; left: 0; right: 0; height: 40px;
+  flex: none; height: 40px;
   display: flex; align-items: center; gap: 8px;
   padding: 0 150px 0 10px;
   background: #17181c; border-bottom: 1px solid #23252b;
@@ -17,75 +24,149 @@ body { padding: 54px 22px 20px; }
 #wordmark .accent { color: #8ab4f8; }
 .part { padding-left: 10px; border-left: 1px solid #2b2d33; font-size: 12px; color: #9aa0a6; }
 
+/* A setting's group: what it is about, then a surface that holds its rows */
+.section-head { margin-bottom: 7px; padding: 0 2px; }
+.section-head h2 { font-size: 13px; font-weight: 600; letter-spacing: .01em; color: #e8eaed; }
+.section-head p { margin-top: 2px; font-size: 12px; line-height: 1.4; color: #9aa0a6; }
+.card { background: #1b1c22; border: 1px solid #282a31; border-radius: 10px; overflow: hidden; }
+
 .row {
   display: flex; align-items: center; justify-content: space-between;
-  gap: 16px; padding: 13px 0; border-bottom: 1px solid #23252b;
+  gap: 20px; min-height: 50px; padding: 9px 16px;
 }
-.label { font-size: 14px; }
-.hint { font-size: 12px; color: #9aa0a6; margin-top: 3px; line-height: 1.45; max-width: 310px; }
-
-h2 {
-  font-size: 12px; font-weight: 600; margin: 4px 0 10px;
-  color: #9aa0a6; text-transform: uppercase; letter-spacing: 0.08em;
-}
-.section-hint { margin: -4px 0 12px; max-width: none; }
-h2 + .row, .acc-head + #accounts { border-top: none; }
+.row:not([hidden]) ~ .row { border-top: 1px solid #26282e; }
+.row:hover { background: rgba(255, 255, 255, 0.025); }
+.row > div { flex: 1; min-width: 0; } /* the words take all the room the control leaves */
+.label { font-size: 14px; line-height: 1.35; }
+.hint { font-size: 12px; color: #9aa0a6; margin-top: 1px; line-height: 1.4; }
 
 /* One row per account, with a column for each of its switches. */
 .acc-head, .acc-row {
-  display: grid; grid-template-columns: minmax(0, 1fr) 76px 76px 76px;
-  align-items: center; column-gap: 8px;
+  display: grid; grid-template-columns: minmax(0, 1fr) 86px 86px 86px;
+  align-items: center; column-gap: 8px; padding: 0 16px;
 }
 .acc-head {
-  padding: 0 0 6px; font-size: 11px; color: #9aa0a6; text-align: center;
+  padding-top: 12px; padding-bottom: 8px;
+  font-size: 11px; font-weight: 600; letter-spacing: .04em; color: #8a9098; text-align: center;
+  border-bottom: 1px solid #26282e;
 }
 .acc-head span:first-child { text-align: left; }
-.acc-row { padding: 10px 0; border-bottom: 1px solid #23252b; }
+.acc-row { padding-top: 8px; padding-bottom: 8px; }
+.acc-row:hover { background: rgba(255, 255, 255, 0.025); }
+.acc-row + .acc-row { border-top: 1px solid #26282e; }
 .acc-row .toggle { justify-self: center; }
-.who { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.who .dot {
-  flex: none; width: 26px; height: 26px; border-radius: 50%;
-  display: flex; align-items: center; justify-content: center;
-  color: #fff; font-size: 12px; font-weight: 600;
-}
-.who .name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.who { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.who .text { display: flex; flex-direction: column; min-width: 0; }
+.who .name { font-size: 13px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.who .service { margin-top: 1px; font-size: 11.5px; line-height: 1.3; color: #9aa0a6; }
+.who .service:empty { display: none; }
 #accounts:not(:empty) + #no-accounts { display: none; }
+#names:not(:empty) + #no-names { display: none; }
+.empty { padding: 14px 16px; font-size: 12.5px; color: #9aa0a6; }
+
+/* Under "Accounts": one row per account — its avatar, a box for its name over
+   its address, and the colours it may wear. */
+.name-row { display: flex; align-items: center; gap: 12px; padding: 9px 16px; min-width: 0; }
+.name-row:hover { background: rgba(255, 255, 255, 0.025); }
+.name-row + .name-row { border-top: 1px solid #26282e; }
+.name-row .text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.name-row .address { font-size: 11.5px; line-height: 1.3; color: #9aa0a6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.name-input {
+  width: 100%; min-width: 0; font: inherit; font-size: 13px; color: #e8eaed;
+  background: #141519; border: 1px solid #3a3d45; border-radius: 6px; padding: 4px 9px;
+  text-overflow: ellipsis;
+}
+.name-input::placeholder { color: #6f747b; }
+.name-input:hover { border-color: #4a4e57; }
+.name-input:focus { outline: none; border-color: #8ab4f8; }
+.swatches { flex: none; display: flex; gap: 5px; }
+.swatch {
+  position: relative; width: 20px; height: 20px; padding: 0;
+  border: none; border-radius: 50%; background: var(--swatch); cursor: pointer;
+}
+.swatch:hover { box-shadow: 0 0 0 1px #1b1c22, 0 0 0 2.5px #9aa0a6; }
+.swatch[aria-pressed="true"] { box-shadow: 0 0 0 2px #1b1c22, 0 0 0 3.5px #e8eaed; } /* the one chosen is ringed in white */
+.swatch:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 2px; }
+.swatch.none { background: transparent; border: 1px solid #5f6368; }
+.swatch.none::after {
+  content: ''; position: absolute; left: 1px; right: 1px; top: 50%; height: 1.5px;
+  background: #9aa0a6; transform: rotate(-45deg);
+}
+
+/* An account as the sidebar shows it: its photo, else the initial of its address
+   (or the service's outline until one shows up). Which service it is is said
+   in words beside it, so it wears no badge here. */
+.avatar {
+  position: relative; flex: none; width: 30px; height: 30px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  color: #fff; font-size: 13px; font-weight: 600;
+}
+.avatar img { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; display: block; }
+.avatar svg.mark { width: 16px; height: 16px; fill: #fff; }
+
+/* The colour chosen for an account, as the sidebar shows it: a ring just inside the edge. */
+.avatar.ring::after {
+  content: ''; position: absolute; inset: 2px;
+  border: 1.5px solid var(--ring); border-radius: 50%;
+  pointer-events: none;
+}
+
+/* An account that has signed out, as the sidebar shows it: its avatar dimmed,
+   with an amber "!" where the service's badge is not. */
+.acc-row.signed-out .avatar, .name-row.signed-out .avatar { opacity: 0.6; }
+.avatar .signed {
+  position: absolute; right: -4px; bottom: -4px; z-index: 1;
+  width: 14px; height: 14px; border-radius: 50%;
+  background: #f9ab00; color: #202124;
+  font-size: 9px; font-weight: 800; line-height: 14px; text-align: center;
+  box-shadow: 0 0 0 2px #1b1c22;
+}
 
 .toggle {
-  position: relative; flex: none; width: 42px; height: 24px;
-  border: none; border-radius: 12px; background: #3c4043;
-  cursor: pointer; transition: background 0.15s;
+  position: relative; flex: none; width: 40px; height: 22px;
+  border: none; border-radius: 11px; background: #3c4043;
+  cursor: pointer; transition: background 0.18s;
 }
 .toggle::after {
   content: ''; position: absolute; top: 3px; left: 3px;
-  width: 18px; height: 18px; border-radius: 50%;
-  background: #9aa0a6; transition: left 0.15s, background 0.15s;
+  width: 16px; height: 16px; border-radius: 50%;
+  background: #c4c7cc; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  transition: left 0.18s, background 0.18s;
 }
-.toggle:hover { background: #4d5156; }
+.toggle:hover { background: #474b52; }
 .toggle.on { background: #8ab4f8; }
 .toggle.on:hover { background: #aecbfa; }
-.toggle.on::after { left: 21px; background: #202124; }
-
-.foot { margin-top: 14px; font-size: 12px; color: #5f6368; }
+.toggle.on::after { left: 21px; background: #1b1c22; }
+.toggle:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 2px; }
 
 /* The wordmark: MINIMAL with one more letter, which is the one in colour */
 .wordmark { font-weight: 600; letter-spacing: .06em; }
 .wordmark .accent { color: #8ab4f8; }
-.foot .wordmark { font-size: 13px; }
-.foot #version { margin-left: 6px; }
+.foot {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  margin-top: 14px; font-size: 12px; color: #5f6368;
+}
+.foot .wordmark { font-size: 12px; }
+.foot #version { color: #6f747b; }
 
-/* A row's control can also be a button or a list. */
+/* A row's control: a switch, a button, or a list. A button is the one thing to
+   do in accent blue; one of several, in grey. */
 .action {
-  flex: none; font: inherit; font-size: 13px; color: #e8eaed;
-  background: #3c4043; border: none; border-radius: 6px; padding: 6px 12px; cursor: pointer;
+  flex: none; min-width: 110px; font: inherit; font-size: 13px; font-weight: 600; color: #202124; text-align: center;
+  background: #8ab4f8; border: none; border-radius: 6px; padding: 7px 14px; cursor: pointer;
+  transition: background 0.12s;
 }
-.action:hover { background: #4d5156; }
-.action[hidden] { display: none; }
+.action:hover { background: #aecbfa; }
+.action.quiet { min-width: 112px; font-weight: 400; color: #e8eaed; background: #2c2f36; border: 1px solid #3a3d45; padding: 6px 13px; }
+.action.quiet:hover { background: #343841; }
+.action:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 2px; }
 select {
-  flex: none; max-width: 170px; font: inherit; font-size: 13px; color: #e8eaed;
-  background: #3c4043; border: 1px solid #5f6368; border-radius: 6px; padding: 5px 8px;
+  flex: none; max-width: 190px; font: inherit; font-size: 13px; color: #e8eaed;
+  background: #141519 url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%239aa0a6' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><path d='m6 9 6 6 6-6'/></svg>") no-repeat right 9px center;
+  border: 1px solid #3a3d45; border-radius: 6px; padding: 6px 28px 6px 10px;
+  appearance: none; cursor: pointer; text-overflow: ellipsis;
 }
+select:hover { border-color: #4a4e57; }
 select:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
-select:disabled { opacity: 0.6; }
-
-.row[hidden] { display: none; }
+select:disabled { opacity: 0.55; cursor: default; }
+select option { background: #1b1c22; color: #e8eaed; }

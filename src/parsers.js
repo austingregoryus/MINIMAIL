@@ -86,9 +86,30 @@ function parseFeed(xml) {
       const f = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(m[1]);
       return f ? decodeXml(f[1]).trim() : '';
     };
-    entries.push({ id: field('id'), sender: field('name'), email: field('email'), subject: field('title') });
+    entries.push({ id: field('id'), sender: field('name'), email: field('email'), subject: field('title'), link: feedLink(m[1]) });
   }
   return { count, entries };
+}
+
+// Where an entry of a feed says its message is: the address of its alternate
+// link, if it gives one (else of any link it carries).
+function feedLink(entry) {
+  const links = entry.match(/<link\b[^>]*>/gi) || [];
+  const tag = links.find((one) => /\brel\s*=\s*["']alternate["']/i.test(one)) || links[0];
+  const found = tag && /\bhref\s*=\s*["']([^"']*)["']/i.exec(tag);
+  return found ? decodeXml(found[1]).trim() : '';
+}
+
+// Whether two addresses are the same page with another fragment: a page takes
+// such a move inside itself, without loading again.
+function samePage(a, b) {
+  try {
+    const x = new URL(a);
+    const y = new URL(b);
+    return x.href !== y.href && x.origin === y.origin && x.pathname === y.pathname && x.search === y.search;
+  } catch {
+    return false;
+  }
 }
 
 // Keep a bounded history because unread entries can leave the feed window and
@@ -289,6 +310,93 @@ function withNotifyDefaults(notify, legacy = {}) {
   };
 }
 
+// A sender's picture, as an Inbox page gives its address. Only what comes from
+// the service's own picture host is taken — anything else in that place would
+// be an address a message put there. A picture the host serves in a chosen
+// size is asked for in one that stays sharp where a banner shows it larger.
+// Returns null for anything else.
+function senderPictureUrl(src, origin) {
+  const s = String(src || '');
+  if (typeof origin !== 'string' || !s.startsWith(`${origin}/`)) return null;
+  try {
+    const u = new URL(s);
+    if (u.origin !== origin || u.username || u.password) return null;
+  } catch {
+    return null;
+  }
+  return s.replace(/=s\d+(-[a-z-]+)?(?=[?#]|$)/i, (_m, flags) => `=s128${flags || ''}`);
+}
+
+// An address as feeds and pages write it, reduced to what is compared. A feed
+// may write it as "Name <address>", so only the address is taken.
+function cleanAddress(address) {
+  const s = String(address || '');
+  const found = /[^\s<>@,;:"'()[\]]+@[^\s<>@,;:"'()[\]]+/.exec(s);
+  return (found ? found[0] : s).trim().toLowerCase().replace(/[.,;:!?]+$/, '');
+}
+
+// Where to put the window, given where it was last and the work areas of the
+// screens there are now. One saved on a screen that is no longer attached
+// comes back on the nearest one, and one larger than any screen is cut to fit.
+// Nothing usable saved is null: the caller then uses its own default.
+function placeWindow(saved, workAreas) {
+  const areas = (Array.isArray(workAreas) ? workAreas : []).filter((a) => a && a.width > 0 && a.height > 0);
+  if (!saved || !areas.length || ![saved.x, saved.y, saved.width, saved.height].every((n) => Number.isFinite(n))) return null;
+  const x2 = saved.x + saved.width;
+  const y2 = saved.y + saved.height;
+  const overlap = (a) => Math.max(0, Math.min(x2, a.x + a.width) - Math.max(saved.x, a.x)) * Math.max(0, Math.min(y2, a.y + a.height) - Math.max(saved.y, a.y));
+  // Nearest, measured from the window's centre to the nearest point of the area.
+  const cx = saved.x + saved.width / 2;
+  const cy = saved.y + saved.height / 2;
+  const distance = (a) => {
+    const dx = Math.max(a.x - cx, cx - (a.x + a.width), 0);
+    const dy = Math.max(a.y - cy, cy - (a.y + a.height), 0);
+    return dx * dx + dy * dy;
+  };
+  const area = areas.reduce((best, a) => (overlap(a) > overlap(best) || (overlap(a) === overlap(best) && distance(a) < distance(best)) ? a : best), areas[0]);
+  const width = Math.min(saved.width, area.width);
+  const height = Math.min(saved.height, area.height);
+  return {
+    x: Math.min(Math.max(saved.x, area.x), area.x + area.width - width),
+    y: Math.min(Math.max(saved.y, area.y), area.y + area.height - height),
+    width,
+    height,
+    maximized: saved.maximized === true,
+  };
+}
+
+// Zoom as a browser offers it: fixed steps rather than a multiple of whatever
+// is showing, so the same presses always land on the same sizes and 100% is a
+// step of its own. A size that is not a step (one set by something else) goes
+// to the next step beyond it.
+const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5];
+function zoomStep(factor, direction) {
+  const now = Number(factor) > 0 ? Number(factor) : 1;
+  if (direction === 'in') return ZOOM_STEPS.find((step) => step > now) || ZOOM_STEPS[ZOOM_STEPS.length - 1];
+  if (direction === 'out') return [...ZOOM_STEPS].reverse().find((step) => step < now) || ZOOM_STEPS[0];
+  return now;
+}
+
+// With what Windows is told to start Minimail at login: only whether to start
+// it out of sight, which needs the window to be closable without an end to
+// Minimail.
+function loginItemArgs(prefs) {
+  return prefs && prefs.startHidden === true && prefs.closeToTray === true ? ['--hidden'] : [];
+}
+
+// What an account may be called, from whatever was typed: one line of at most
+// 40 characters, or nothing. The address it is reached by is kept apart, and
+// never changed by this.
+function cleanName(value) {
+  if (typeof value !== 'string') return '';
+  return Array.from(value.replace(/\s+/g, ' ').trim()).slice(0, 40).join('');
+}
+
+// The colour an account was given: "#rrggbb" in lower case, or null for none.
+function cleanColor(value) {
+  return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : null;
+}
+
 module.exports = {
   parseInboxCount,
   parseEmail,
@@ -311,4 +419,13 @@ module.exports = {
   isMuted,
   notificationPlan,
   withNotifyDefaults,
+  senderPictureUrl,
+  cleanAddress,
+  placeWindow,
+  zoomStep,
+  ZOOM_STEPS,
+  samePage,
+  loginItemArgs,
+  cleanName,
+  cleanColor,
 };

@@ -9,12 +9,15 @@ const unreadChip = document.getElementById('unread');
 const accountButtons = new Map();
 
 function tooltip(a, index) {
-  const who = /@/.test(a.label) ? `${a.label} (${a.providerName})` : `${a.providerName} account`;
+  // Its name where it has one, then the address it is reached by, and the service.
+  const withAddress = (who) => /@/.test(a.label) ? `${who} — ${a.label} (${a.providerName})` : `${who} (${a.providerName})`;
+  const who = a.name ? withAddress(a.name) : /@/.test(a.label) ? `${a.label} (${a.providerName})` : `${a.providerName} account`;
   const shortcut = `(Ctrl+${index + 1})`;
   if (a.loadFailed) return `${who} — could not load, select to retry ${shortcut}`;
   if (a.loading) return `${who} — loading… ${shortcut}`;
   const unread = a.showCount !== false && (a.count || a.countStale)
     ? ` — ${a.count.toLocaleString('en-US')} unread${a.countStale ? ' (last known count)' : ''}` : '';
+  if (a.signedOut) return `${who} — signed out, select to sign in again ${shortcut}`;
   if (a.asleep) return `${who}${unread} — select to load ${shortcut}`;
   return `${who}${unread} ${shortcut}`;
 }
@@ -117,16 +120,21 @@ function render(state) {
     }
     if (root.children[i] !== b) root.insertBefore(b, root.children[i] || null);
     b.replaceChildren();
-    b.className = 'acct' + (a.active ? ' active' : '') + (a.asleep ? ' asleep' : '') + (a.loading ? ' loading' : '');
+    b.className = 'acct' + (a.active ? ' active' : '') + (a.asleep ? ' asleep' : '') + (a.loading ? ' loading' : '') + (a.signedOut ? ' signed-out' : '');
     b.style.background = a.color;
+    // A colour chosen in Settings is worn as a ring inside the edge of the avatar.
+    if (a.ring) b.style.setProperty('--ring', a.ring);
+    else b.style.removeProperty('--ring');
+    b.classList.toggle('ring', !!a.ring);
     if (a.avatar) {
       const img = document.createElement('img');
       img.src = a.avatar;
       img.alt = '';
       img.draggable = false;
       b.appendChild(img);
-    } else if (/@/.test(a.label || '')) {
-      b.textContent = a.label[0].toUpperCase(); // address known, no photo: its initial
+    } else if (a.name || /@/.test(a.label || '')) {
+      // No photo: the initial of what it is called — its name, else its address
+      b.textContent = Array.from(a.name || a.label)[0].toUpperCase();
     } else {
       // Neither photo nor address yet (the label is the service's name): the avatar
       // itself is the service's mark, or its initial where it has none.
@@ -139,7 +147,13 @@ function render(state) {
     b.setAttribute('aria-pressed', String(a.active));
     // The badge says which service this is. It would only repeat the avatar
     // when that already shows the service's mark or initial.
-    if (a.avatar || /@/.test(a.label || '')) b.appendChild(providerBadge(a));
+    if (a.avatar || a.name || /@/.test(a.label || '')) b.appendChild(providerBadge(a));
+    if (a.signedOut) {
+      const chip = document.createElement('span');
+      chip.className = 'signed';
+      chip.textContent = '!';
+      b.appendChild(chip);
+    }
     if (a.showCount !== false && (a.count || a.countStale)) {
       const dot = document.createElement('span');
       dot.className = 'dot';
@@ -165,9 +179,11 @@ function render(state) {
   const total = accounts.reduce((sum, a) => sum + a.count, 0);
   const stale = accounts.some((a) => a.countStale);
   // Logo and wordmark are always there; the account and the unread total follow.
-  const named = active && /@/.test(active.label) ? active.label : '';
+  // The account is called by its name where it has one, else by its address.
+  const address = active && /@/.test(active.label) ? active.label : '';
+  const named = (active && active.name) || address;
   accountText.textContent = named;
-  accountText.title = named;
+  accountText.title = active && active.name && address ? `${active.name} — ${address}` : named;
   accountText.hidden = !named;
   unreadChip.textContent = total || stale ? `${stale ? '~' : ''}${total.toLocaleString('en-US')}` : '';
   unreadChip.title = total || stale ? `${total.toLocaleString('en-US')} unread${stale ? ' (includes last known counts)' : ''}` : '';
@@ -251,6 +267,52 @@ dlFolder.addEventListener('click', () => {
 
 api.onDownload(handleDownload);
 api.lastDownload().then(handleDownload); // a download that finished before this listener existed
+
+// Find in page: a box in the title bar. The looking itself is the page's own;
+// what arrives here is where it has got to.
+const findBox = document.getElementById('find');
+const findText = document.getElementById('find-text');
+const findCount = document.getElementById('find-count');
+
+function showFind() {
+  document.body.classList.add('finding');
+  findBox.inert = false;
+  findBox.classList.add('show');
+  findText.focus();
+  findText.select(); // opened again: what was looked for is still there, and typing replaces it
+}
+
+function hideFind() {
+  document.body.classList.remove('finding');
+  findBox.inert = true;
+  findBox.classList.remove('show', 'none');
+  findText.value = '';
+  findCount.textContent = '';
+}
+
+api.onFindShow(showFind);
+api.onFindHide(hideFind);
+api.onFindResult(({ ordinal, matches }) => {
+  findCount.textContent = matches ? `${ordinal} of ${matches}` : 'No matches';
+  findBox.classList.toggle('none', matches === 0);
+});
+findText.addEventListener('input', () => api.findInput(findText.value));
+findText.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    api.findStep(e.shiftKey ? 'backward' : 'forward');
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    api.findClose();
+  }
+});
+const stepFrom = (direction) => {
+  findText.focus(); // the arrows are a click away from where the next letter should go
+  api.findStep(direction);
+};
+document.getElementById('find-next').addEventListener('click', () => stepFrom('forward'));
+document.getElementById('find-prev').addEventListener('click', () => stepFrom('backward'));
+document.getElementById('find-close').addEventListener('click', () => api.findClose());
 
 // "Sound but no pop-up" needs a sound of our own: a short two-note chime,
 // synthesised here so that no sound file is needed.

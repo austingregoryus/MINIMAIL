@@ -13,87 +13,178 @@
   <span class="part">Settings</span>
 </div>
 
-<h2>Accounts</h2>
-<p class="hint section-hint">What each account does when new mail arrives. The unread count is the red number on its avatar in the sidebar.</p>
-<div class="acc-head"><span></span><span>Unread count</span><span>Sound</span><span>Pop-up</span></div>
-<div id="accounts"></div>
-<p class="hint" id="no-accounts" hidden>No accounts yet. Add one with the + button in the sidebar.</p>
+<div class="page">
+<div class="content">
+<main>
+  <section>
+    <div class="section-head">
+      <h2>Accounts</h2>
+      <p>A name and a colour tell two accounts on the same service apart. Both are optional, and neither changes the address or how the account signs in.</p>
+    </div>
+    <div class="card">
+      <div id="names"></div>
+      <p class="empty" id="no-names" hidden>No accounts yet. Add one with the + button in the sidebar.</p>
+    </div>
+  </section>
 
-<h2>App</h2>
+  <section>
+    <div class="section-head">
+      <h2>Notifications</h2>
+      <p>What each account does when new mail arrives. The unread count is the red number on its avatar in the sidebar.</p>
+    </div>
+    <div class="card">
+      <div class="acc-head"><span></span><span>Unread count</span><span>Sound</span><span>Pop-up</span></div>
+      <div id="accounts"></div>
+      <p class="empty" id="no-accounts" hidden>No accounts yet. Add one with the + button in the sidebar.</p>
+    </div>
+  </section>
 
-<div class="row" id="mail-row">
-  <div>
-    <div class="label">Default mail app</div>
-    <div class="hint" id="mail-status">Checking…</div>
-  </div>
-  <button class="action" id="mail-default" type="button">Set as default</button>
-</div>
+  <section>
+    <div class="section-head">
+      <h2>Windows</h2>
+    </div>
+    <div class="card">
+      <div class="row">
+        <div>
+          <div class="label">Taskbar badge</div>
+          <div class="hint">Show the total unread count on the Windows taskbar icon.</div>
+        </div>
+        <button class="toggle" id="p-showBadge" type="button" aria-label="Taskbar badge"></button>
+      </div>
 
-<div class="row">
-  <div>
-    <div class="label">Taskbar badge</div>
-    <div class="hint">Show the total unread count on the Windows taskbar icon.</div>
-  </div>
-  <button class="toggle" id="p-showBadge" type="button" aria-label="Taskbar badge"></button>
-</div>
+      <div class="row">
+        <div>
+          <div class="label">Start at login</div>
+          <div class="hint">Launch Minimail when you sign in to Windows.</div>
+        </div>
+        <button class="toggle" id="p-launchOnStartup" type="button" aria-label="Start at login"></button>
+      </div>
 
-<div class="row">
-  <div>
-    <div class="label">Prefetch background accounts</div>
-    <div class="hint">Load your other accounts right after launch for instant switching. Uses more memory. Gmail can check for new mail before you open the account. Applies on next launch.</div>
-  </div>
-  <button class="toggle" id="p-prefetchAccounts" type="button" aria-label="Prefetch background accounts"></button>
-</div>
+      <div class="row">
+        <div>
+          <div class="label">Keep running when the window is closed</div>
+          <div class="hint">Closing the window only hides it. Minimail keeps checking for mail; click its icon next to the clock to get the window back, and quit from that icon’s right-click menu.</div>
+        </div>
+        <button class="toggle" id="p-closeToTray" type="button" aria-label="Keep running when the window is closed"></button>
+      </div>
 
-<div class="row">
-  <div>
-    <div class="label">Auto-sleep background Gmail accounts</div>
-    <div class="hint">Unload Gmail accounts you haven&#8217;t used for 10 minutes to free memory. They keep checking for new mail; clicking one reloads it. Other services can only be checked while open, so they stay loaded unless the switch below is on.</div>
-  </div>
-  <button class="toggle" id="p-sleepAccounts" type="button" aria-label="Auto-sleep background Gmail accounts"></button>
-</div>
+      <div class="row">
+        <div>
+          <div class="label">Start hidden when Windows starts Minimail</div>
+          <div class="hint">With “Start at login” on, Minimail comes up as only an icon next to the clock. It needs “Keep running” on as well.</div>
+        </div>
+        <button class="toggle" id="p-startHidden" type="button" aria-label="Start hidden when Windows starts Minimail"></button>
+      </div>
+    </div>
+  </section>
 
-<div class="row">
-  <div>
-    <div class="label">Also unload Proton, Outlook, Yahoo and AOL accounts</div>
-    <div class="hint">They can only be checked while open, so instead of staying loaded they reload out of sight every 5 minutes to look for new mail. Their notifications can then be up to 5 minutes late, and they reload when you click them.</div>
-  </div>
-  <button class="toggle" id="p-dozeOthers" type="button" aria-label="Also unload Proton, Outlook, Yahoo and AOL accounts"></button>
-</div>
+  <section>
+    <div class="section-head">
+      <h2>Updates</h2>
+      <p>Minimail can let you know when a new release is out. Installing it stays with you.</p>
+    </div>
+    <div class="card">
+      <div class="row" id="update-row">
+        <div>
+          <div class="label" id="update-label">Has not checked yet</div>
+          <div class="hint" id="update-hint">Minimail checks once a day.</div>
+        </div>
+        <button class="action" id="update-action" type="button">Check now</button>
+      </div>
 
-<div class="row">
-  <div>
-    <div class="label">Also unload the account on screen when I&#8217;m away</div>
-    <div class="hint">Once the window has been minimized or fully covered for 10 minutes, unload the Gmail account it is showing as well. New mail is still notified; it reloads when you come back. Never while you have a compose open.</div>
-  </div>
-  <button class="toggle" id="p-sleepWhenAway" type="button" aria-label="Also unload the account on screen when I&#8217;m away"></button>
-</div>
+      <div class="row">
+        <div>
+          <div class="label">Check for new releases</div>
+          <div class="hint">Once a day, Minimail asks GitHub which release is the newest. That request carries nothing about you or your mail, and nothing is downloaded or installed: the installer is yours to run from the release page.</div>
+        </div>
+        <button class="toggle" id="p-checkUpdates" type="button" aria-label="Check for new releases"></button>
+      </div>
+    </div>
+  </section>
 
-<div class="row">
-  <div>
-    <div class="label">Start at login</div>
-    <div class="hint">Launch Minimail when you sign in to Windows.</div>
-  </div>
-  <button class="toggle" id="p-launchOnStartup" type="button" aria-label="Start at login"></button>
-</div>
+  <section>
+    <div class="section-head">
+      <h2>Email links</h2>
+      <p>Email links clicked anywhere in Windows.</p>
+    </div>
+    <div class="card">
+      <div class="row" id="mail-row">
+        <div>
+          <div class="label">Default mail app</div>
+          <div class="hint" id="mail-status">Checking…</div>
+        </div>
+        <button class="action" id="mail-default" type="button">Set as default</button>
+      </div>
 
-<div class="row">
-  <div>
-    <div class="label">Compose from</div>
-    <div class="hint">The account an email link opens when it is clicked outside Minimail. A link inside an account opens a compose in that account.</div>
-  </div>
-  <select id="compose-from" aria-label="Compose from"></select>
-</div>
+      <div class="row">
+        <div>
+          <div class="label">Compose from</div>
+          <div class="hint">The account an email link opens when it is clicked outside Minimail. A link inside an account opens a compose in that account.</div>
+        </div>
+        <select id="compose-from" aria-label="Compose from"></select>
+      </div>
+    </div>
+  </section>
 
-<div class="row">
-  <div>
-    <div class="label">Troubleshooting</div>
-    <div class="hint">Keeps the last 300 link, download and compose steps in memory, never on disk. Copy them when a link or a download does not behave, and paste them into a bug report.</div>
-  </div>
-  <button class="action" id="copy-activity" type="button">Copy activity</button>
-</div>
+  <section>
+    <div class="section-head">
+      <h2>Memory</h2>
+      <p>An account&#8217;s page costs memory while it is open. These switches unload pages that are not in use, and load them again when they are needed.</p>
+    </div>
+    <div class="card">
+      <div class="row">
+        <div>
+          <div class="label">Prefetch background accounts</div>
+          <div class="hint">Load your other accounts right after launch for instant switching. Uses more memory. Gmail can check for new mail before you open the account. Applies on next launch.</div>
+        </div>
+        <button class="toggle" id="p-prefetchAccounts" type="button" aria-label="Prefetch background accounts"></button>
+      </div>
+
+      <div class="row">
+        <div>
+          <div class="label">Auto-sleep background Gmail accounts</div>
+          <div class="hint">Unload Gmail accounts you haven&#8217;t used for 10 minutes to free memory. They keep checking for new mail; clicking one reloads it. Other services can only be checked while open, so they stay loaded unless the switch below is on.</div>
+        </div>
+        <button class="toggle" id="p-sleepAccounts" type="button" aria-label="Auto-sleep background Gmail accounts"></button>
+      </div>
+
+      <div class="row">
+        <div>
+          <div class="label">Also unload Proton, Outlook, Yahoo and AOL accounts</div>
+          <div class="hint">They can only be checked while open, so instead of staying loaded they reload out of sight every 5 minutes to look for new mail. Their notifications can then be up to 5 minutes late, and they reload when you click them.</div>
+        </div>
+        <button class="toggle" id="p-dozeOthers" type="button" aria-label="Also unload Proton, Outlook, Yahoo and AOL accounts"></button>
+      </div>
+
+      <div class="row">
+        <div>
+          <div class="label">Also unload the account on screen when I&#8217;m away</div>
+          <div class="hint">Once the window has been minimized or fully covered for 10 minutes, unload the Gmail account it is showing as well. New mail is still notified; it reloads when you come back. Never while you have a compose open.</div>
+        </div>
+        <button class="toggle" id="p-sleepWhenAway" type="button" aria-label="Also unload the account on screen when I’m away"></button>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="section-head">
+      <h2>Troubleshooting</h2>
+    </div>
+    <div class="card">
+      <div class="row">
+        <div>
+          <div class="label">Copy activity</div>
+          <div class="hint">Keeps the last 300 link, download and compose steps in memory, never on disk. Copy them when a link or a download does not behave, and paste them into a bug report.</div>
+        </div>
+        <button class="action quiet" id="copy-activity" type="button">Copy activity</button>
+      </div>
+    </div>
+  </section>
+</main>
 
 <div class="foot"><span class="wordmark">MINIMA<span class="accent">I</span>L</span> <span id="version"></span></div>
+</div>
+</div>
 <script src="settings.js"></script>
 </body>
 </html>

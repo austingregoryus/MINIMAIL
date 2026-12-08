@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
-const { PROVIDERS, PROVIDER_ORDER, classifyUrl, accountColor } = require('../src/providers');
+const { PROVIDERS, PROVIDER_ORDER, classifyUrl, isSignInUrl, signedOut, messageUrl, accountColor } = require('../src/providers');
 
 test('every provider in the menu is fully described', () => {
   assert.deepEqual(PROVIDER_ORDER, ['gmail', 'outlook', 'outlook-work', 'yahoo', 'aol', 'proton']);
@@ -187,4 +187,69 @@ test('compose: Proton Mail takes the whole email link in its address, on the acc
   assert.equal(compose('https://not-an-email-link.example/'), null);
   assert.equal(classifyUrl(url.href, PROVIDERS.proton), 'app');
   assert.equal(composeCold, true); // signed out, it lands on the sign-in page: no need to wait for the app to know
+});
+
+test('classifyUrl: Google’s sign-out bridge is part of signing in, and nothing else on that site is', () => {
+  const g = PROVIDERS.gmail;
+  assert.equal(classifyUrl('https://www.google.com/accounts/Logout?continue=https://mail.google.com/mail/u/0/', g), 'app');
+  assert.equal(classifyUrl('https://www.google.com/accounts/ServiceLogin?service=mail', g), 'app');
+  assert.equal(classifyUrl('https://www.google.com/accounts', g), 'external'); // only under that path, with its slash
+  assert.equal(classifyUrl('https://www.google.com/accounts.evil.test/Logout', g), 'external');
+  assert.equal(classifyUrl('https://www.google.com/search?q=accounts', g), 'external'); // a link in an email
+  assert.equal(classifyUrl('http://www.google.com/accounts/Logout', g), 'external'); // not over https
+  assert.equal(classifyUrl('https://www.google.com/accounts/Logout', PROVIDERS.proton), 'external'); // another service’s accounts
+});
+
+test('isSignInUrl: an address a service’s account signs in through — its sign-in area, or a bridge', () => {
+  const g = PROVIDERS.gmail;
+  assert.equal(isSignInUrl('https://accounts.google.com/ServiceLogin?service=mail&continue=x', g), true);
+  assert.equal(isSignInUrl('https://accounts.google.com/AddSession?service=mail', g), true);
+  assert.equal(isSignInUrl('https://mail.google.com/mail/u/0/?compose=x', g), false); // the mail, even in a pop-out
+  assert.equal(isSignInUrl('https://accounts.google.com/o/oauth2/auth?client_id=x', g), false); // letting another service in is that service’s business
+  assert.equal(isSignInUrl('https://www.google.com/accounts/Logout?continue=x', g), true); // a bridge, which signing in passes through
+  assert.equal(isSignInUrl('https://www.google.com/search?q=accounts', g), false);
+  assert.equal(isSignInUrl('https://evil.test/', g), false);
+  assert.equal(isSignInUrl('not a url', g), false);
+  const p = PROVIDERS.proton;
+  assert.equal(isSignInUrl('https://account.proton.me/mail/login', p), true);
+  assert.equal(isSignInUrl('https://account.protonmail.com/login', p), true);
+  assert.equal(isSignInUrl('https://mail.proton.me/inbox', p), false);
+  assert.equal(isSignInUrl('https://account.proton.me/login', g), false); // another account kind’s sign-in page
+});
+
+test('signedOut: said by a feed that refuses the account, a check that ended on a sign-in page, or a sign-in page that stayed — and by nothing else', () => {
+  assert.equal(signedOut(undefined), false);
+  assert.equal(signedOut({ feedState: 'ok' }), false);
+  assert.equal(signedOut({ feedState: 'request failed' }), false); // offline is not signed out
+  assert.equal(signedOut({ feedState: 'http 503' }), false); // nor a service that is down
+  assert.equal(signedOut({ feedState: undefined }), false);
+  assert.equal(signedOut({ feedState: 'signed out' }), true);
+  assert.equal(signedOut({ checkPaused: true }), true);
+  assert.equal(signedOut({ signInPage: true }), true);
+});
+
+test('messageUrl: the message’s own address from the entry’s id, else the link the entry carries, else nothing', () => {
+  const g = PROVIDERS.gmail;
+  // Gmail: the id ends in the message’s number, written in hexadecimal after "#inbox/" of its own mailbox.
+  assert.deepEqual(messageUrl({ id: 'tag:gmail.google.com,2004:255', link: '' }, g, '0'), { url: 'https://mail.google.com/mail/u/0/#inbox/ff', by: 'the entry’s id' });
+  assert.deepEqual(messageUrl({ id: 'tag:gmail.google.com,2004:1415494924236345820' }, g, '1'), { url: 'https://mail.google.com/mail/u/1/#inbox/13a4d9224c79d1dc', by: 'the entry’s id' }); // past what a plain number holds
+  assert.deepEqual(messageUrl({ id: 'tag:gmail.google.com,2004:18446744073709551615' }, g, '0'), { url: 'https://mail.google.com/mail/u/0/#inbox/ffffffffffffffff', by: 'the entry’s id' });
+  // An id that gives no number: the entry’s link, where it is a page of the service’s mail.
+  const old = 'https://mail.google.com/mail?account_id=a%40b.c&message_id=255&view=conv&extsrc=atom';
+  assert.deepEqual(messageUrl({ id: 'x', link: old }, g, '0'), { url: old, by: 'the feed’s own link' });
+  assert.deepEqual(messageUrl({ id: '', link: 'https://mail.google.com/mail/u/0/?th=ff&view=conv&extsrc=atom' }, g, '0'), { url: 'https://mail.google.com/mail/u/0/?th=ff&view=conv&extsrc=atom', by: 'the feed’s own link' });
+  // …not a link to the feed itself, nor to another site, nor over plain http.
+  assert.equal(messageUrl({ id: 'x', link: 'https://mail.google.com/mail/feed/atom/16f5a' }, g, '0'), null);
+  assert.equal(messageUrl({ id: 'x', link: 'https://mail.google.com/mail/u/0/feed/atom' }, g, '0'), null);
+  assert.equal(messageUrl({ id: 'x', link: 'https://evil.test/mail/u/0/#inbox/ff' }, g, '0'), null);
+  assert.equal(messageUrl({ id: 'x', link: 'http://mail.google.com/mail/u/0/?th=ff' }, g, '0'), null);
+  assert.equal(messageUrl({ id: 'x', link: 'https://accounts.google.com/ServiceLogin' }, g, '0'), null); // kept inside, but it is not the mail
+  assert.equal(messageUrl({ id: 'x', link: '' }, g, '0'), null);
+  // A service with no address of its own for a mailbox goes by the link alone.
+  const bare = { ...g, urlForMailbox: undefined };
+  assert.deepEqual(messageUrl({ id: 'tag:lab,2004:10', link: old }, bare, '0'), { url: old, by: 'the feed’s own link' });
+  assert.equal(messageUrl({ id: 'tag:lab,2004:10', link: '' }, bare, '0'), null);
+  // Nothing to go on at all.
+  assert.equal(messageUrl(null, g, '0'), null);
+  assert.equal(messageUrl({ id: 'tag:gmail.google.com,2004:255' }, null, '0'), null);
 });

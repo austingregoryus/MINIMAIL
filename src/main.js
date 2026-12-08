@@ -8,19 +8,22 @@
 // which hosts stay in the app, how to read the unread count from the page
 // title, and — for Gmail only — a feed that works with the page closed.
 
-const { app, BrowserWindow, WebContentsView, session, shell, ipcMain, Menu, net, Notification, nativeImage, clipboard, dialog, screen } = require('electron');
+const { app, BrowserWindow, WebContentsView, session, shell, ipcMain, Menu, net, Notification, nativeImage, clipboard, dialog, screen, Tray } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const os = require('node:os');
 const { execFile } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
-const { badgeImage, dotImage } = require('./badge');
-const { parseEmail, parseFeed, mergeFeed, unwrapGoogleRedirect, sanitizeFilename, formatCount, createRiseTracker, riseStep, settleCheckIn, CHECKIN_ZERO_HOLD_MS, MUTE_UNTIL_TURNED_OFF, isMuted, notificationPlan, withNotifyDefaults } = require('./parsers');
-const { PROVIDERS, PROVIDER_ORDER, classifyUrl, webUrl, accountColor } = require('./providers');
+const { badgeImage, dotImage, trayImage } = require('./badge');
+const { parseEmail, parseFeed, mergeFeed, unwrapGoogleRedirect, sanitizeFilename, formatCount, createRiseTracker, riseStep, settleCheckIn, CHECKIN_ZERO_HOLD_MS, MUTE_UNTIL_TURNED_OFF, isMuted, notificationPlan, withNotifyDefaults, senderPictureUrl, cleanAddress, placeWindow, zoomStep, samePage, loginItemArgs, cleanName, cleanColor } = require('./parsers');
+const { PROVIDERS, PROVIDER_ORDER, classifyUrl, isSignInUrl, signedOut, messageUrl, webUrl, accountColor } = require('./providers');
 const { mailClientEntries, CLIENT_KEY } = require('./mailclient');
+const { RELEASES_URL, isNewer, readRelease, requestOptions, keptState, shouldCheck, afterAsk, describeUpdate } = require('./updatecheck');
 
 const DIAGNOSTIC = ['--autotest', '--shot', '--experiment', '--online', '--probe', '--bench'].find((flag) => process.argv.includes(flag));
+// Started by Windows at login with the window done away with (see loginItemArgs).
+const START_HIDDEN = process.argv.includes('--hidden');
 if (DIAGNOSTIC && app.isPackaged) process.exit(2);
 
 // The profile holds sign-ins, cookies and settings. Releases up to 0.3 were
@@ -109,6 +112,9 @@ const checkInLimit = () => Number(process.env.MINIMAIL_CHECKIN_MS) || 45000; // 
 // Gmail's feed is polled this often, page open or not: it is what keeps counts
 // current when no Inbox is showing and what new-mail notifications come from.
 const pollInterval = () => Number(process.env.MINIMAIL_POLL_MS) || 60 * 1000;
+// How long a page of an account's sign-in area has to stay after it loaded
+// before the account counts as signed out.
+const signInSettleDelay = () => Number(process.env.MINIMAIL_SIGNIN_MS) || 4000;
 const FEED_RETRY_MS = 10000; // when the title saw new mail that the feed has not listed yet
 
 const log = (...args) => console.log(...args);
@@ -141,14 +147,69 @@ const reservedPaths = new Set(); // save paths handed out for downloads still in
 // Notifications, sounds, "open in the browser" and menus go through seams, so
 // the offline test harness can record them instead of putting anything on the
 // user's screen or making a sound.
-let notifier = (id, title, body, icon, { silent }) => {
-  if (!Notification.isSupported()) return;
+let notifier = (id, title, body, icon, { silent, open }) => {
+  if (!Notification.isSupported()) return null;
   // Unless silent, the banner carries Windows' own notification sound.
   const toast = new Notification({ title, body, icon, silent });
-  toast.on('click', () => focusApp(id));
+  toast.on('click', () => bannerOpened(id, open));
   toast.on('failed', (_e, error) => debug('[toast] failed:', error));
   toast.show();
+  return toast;
 };
+
+// A banner was clicked: the account is brought in front, and where the banner
+// knows which message it was about, that message is opened (see messageUrl).
+function bannerOpened(id, open) {
+  focusApp(id);
+  if (!open) return;
+  trace('banner', 'open', open.by);
+  openMessage(id, open.url);
+}
+
+// The message a banner announced, in the account's own page. Where only the
+// fragment of the address differs, the page takes it as a move inside itself
+// and does not load again. Otherwise the address is loaded — in a page of its
+// own first if the account's was closed (see showInAccount).
+function openMessage(id, url) {
+  const rec = views.get(id);
+  if (!rec || removingAccounts.has(id) || classifyUrl(url, providerOf(id)) !== 'app') return;
+  const wc = rec.view && !rec.checking ? rec.view.webContents : null;
+  if (wc && !wc.isDestroyed() && samePage(wc.getURL(), url)) wc.loadURL(url).catch(() => {});
+  else showInAccount(id, url);
+  if (settings.activeId !== id) switchTo(id);
+}
+
+// A banner is kept so that it can be taken back once its mail has been read
+// (see settleBanners). Only the last few are; the rest are for Windows to keep.
+const BANNERS_KEPT = 5;
+function keepBanner(id, entries, toast) {
+  const rec = views.get(id);
+  if (!rec || !toast || !entries || !entries.length) return;
+  rec.banners.push({ keys: entries.map((entry) => entry.id), toast });
+  if (rec.banners.length > BANNERS_KEPT) rec.banners.splice(0, rec.banners.length - BANNERS_KEPT);
+}
+
+// Once every message a banner announced has left the feed — read, archived or
+// moved on — the banner is taken out of the notification centre, at the poll
+// that saw it. A banner with no messages of its own (a count that rose) is
+// left to Windows.
+function settleBanners(id, present) {
+  const rec = views.get(id);
+  if (!rec || !rec.banners.length) return;
+  const kept = [];
+  for (const banner of rec.banners) {
+    if (banner.keys.some((key) => present.has(key))) kept.push(banner);
+    else {
+      trace('banner', 'close', 'its mail has been read');
+      try {
+        banner.toast?.close?.();
+      } catch (err) {
+        debug('[toast] could not be closed:', String(err));
+      }
+    }
+  }
+  rec.banners = kept;
+}
 let playSound = () => {
   // Sound without a pop-up: the shell plays a short chime of its own.
   if (win && !win.isDestroyed()) win.webContents.send('shell:sound');
@@ -173,6 +234,11 @@ let settings = {
   launchOnStartup: false,
   composeFrom: null, // the account mailto: links from outside the app open in, instead of asking; null = ask
   mutedUntil: 0, // when the global mute ends (ms); MUTE_UNTIL_TURNED_OFF for "until I turn it back on"; 0 = not muted
+  winBounds: null, // { x, y, width, height, maximized }: where the window last was; null = it has not been placed yet
+  closeToTray: false, // closing the window only hides it, and Minimail goes on checking for mail (see createTray)
+  startHidden: false, // started by Windows at login, it is only an icon next to the clock; needs closeToTray
+  checkUpdates: true, // ask GitHub once a day which release is the newest (see askForRelease)
+  update: { checkedAt: 0, latest: null, available: null, page: null, failedAt: 0 }, // what the last ask found
 };
 
 function readJson(file) {
@@ -220,7 +286,7 @@ function saveSettings() {
 }
 
 function publicPrefs() {
-  const { showBadge, prefetchAccounts, sleepAccounts, sleepWhenAway, dozeOthers, sidebarCollapsed, launchOnStartup } = settings;
+  const { showBadge, prefetchAccounts, sleepAccounts, sleepWhenAway, dozeOthers, sidebarCollapsed, launchOnStartup, closeToTray, startHidden } = settings;
   return {
     showBadge,
     prefetchAccounts,
@@ -229,6 +295,10 @@ function publicPrefs() {
     dozeOthers,
     sidebarCollapsed,
     launchOnStartup,
+    closeToTray,
+    startHidden,
+    checkUpdates: settings.checkUpdates !== false,
+    update: releaseSummary(),
     composeFrom: accountRecord(settings.composeFrom) ? settings.composeFrom : null, // an account that was removed is not a choice
     mutedUntil: isMuted(settings.mutedUntil) ? Number(settings.mutedUntil) : 0, // 0 = not muted
   };
@@ -254,6 +324,8 @@ function accountsPayload() {
     return {
       id: a.id,
       label: a.label,
+      name: cleanName(a.name) || null, // what the user calls it, where they have given a name; the address stays the label
+      ring: cleanColor(a.color), // the colour it wears round its avatar, where one was chosen; null = none
       avatar: a.avatar || null,
       color: accountColor(a.label, provider.id, index),
       provider: provider.id,
@@ -266,6 +338,7 @@ function accountsPayload() {
       showCount: !a.notify || a.notify.count !== false, // this account's "unread count" switch
       notify: a.notify || null, // { count, sound, banner } for the Settings window
       active: a.id === settings.activeId,
+      signedOut: named && signedOut(rec), // it has signed in before, and its session is gone (see signedOut)
       // No page of its own right now: unloaded by auto-sleep, or never loaded
       // (prefetch off). A page that is only being read out of sight counts as
       // unloaded too: it is gone in a moment.
@@ -280,10 +353,16 @@ function pushAccounts() {
   for (const w of [win, settingsWin]) if (w && !w.isDestroyed()) w.webContents.send('state:changed', payload);
 }
 
+// What all the accounts have unread between them, and whether any of it is a last known count.
+function unreadTotal() {
+  const recs = [...views.values()];
+  return { total: recs.reduce((sum, r) => sum + r.count, 0), stale: recs.some((r) => r.countStale) };
+}
+
 function updateBadge() {
+  updateTray();
   if (!win || win.isDestroyed()) return;
-  const total = [...views.values()].reduce((sum, r) => sum + r.count, 0);
-  const stale = [...views.values()].some((r) => r.countStale);
+  const { total, stale } = unreadTotal();
   win.setTitle(total ? `${APP_NAME} (${stale ? '~' : ''}${formatCount(total)})` : APP_NAME);
   const shown = settings.showBadge === false ? 0 : total;
   if (process.platform === 'win32') win.setOverlayIcon(badgeImage(shown), `${formatCount(total)} unread${stale ? ' (includes last known counts)' : ''}`);
@@ -431,8 +510,59 @@ function feedFetch(id, slot) {
 
 function setFeedState(id, rec, state) {
   if (rec.feedState === state) return;
+  const was = rec.feedState === 'signed out';
   rec.feedState = state;
   debug('[feed]', id, state);
+  if (state === 'signed out') tellSignedOut(id);
+  else if (state === 'ok') rec.signedOutTold = false; // signed in again: the next time it ends is news
+  if (was || state === 'signed out') pushAccounts(); // its avatar wears a mark for exactly as long as this lasts
+}
+
+// An account that has signed out is said once, with a banner that goes to that
+// account — unless its sign-in page is already in front of the user. Once,
+// because the feed keeps answering "signed out" on every poll until it is
+// signed in again, and a check of its page says the same. An account with no
+// address yet has not signed in at all: it is on its way in, not out.
+function tellSignedOut(id) {
+  const rec = views.get(id);
+  const acct = accountRecord(id);
+  if (!rec || removingAccounts.has(id) || !acct || rec.signedOutTold || !/@/.test(acct.label || '')) return;
+  rec.signedOutTold = true;
+  trace('account', 'signed out', 'its session has ended');
+  if (settings.activeId === id && win && !win.isDestroyed() && win.isFocused()) return;
+  const plan = notificationPlan(acct.notify, settings.mutedUntil);
+  if (!plan.banner) return;
+  const picture = acct.avatar ? nativeImage.createFromDataURL(acct.avatar) : undefined;
+  notifier(id, accountTitle(acct), 'Signed out. Select the account to sign in again.', picture, { silent: true });
+}
+
+// Whether the account's page is a sign-in page that stayed. Called whenever
+// its page settles somewhere. Off the sign-in area, the mark goes at once. On
+// it, the page first gets the time it needs to go on to the mail by itself,
+// which is what one does whose session is still good.
+function watchSignInPage(id) {
+  const rec = views.get(id);
+  if (!rec) return;
+  const view = rec.view;
+  if (!view || rec.checking || removingAccounts.has(id) || !isSignInUrl(view.webContents.getURL(), providerOf(id))) {
+    clearTimeout(rec.signInTimer);
+    rec.signInTimer = null;
+    if (rec.signInPage) {
+      rec.signInPage = false;
+      pushAccounts();
+    }
+    return;
+  }
+  if (rec.signInTimer || rec.signInPage) return; // already waiting, or already counted
+  rec.signInTimer = setTimeout(() => {
+    rec.signInTimer = null;
+    if (rec.view !== view || rec.checking || removingAccounts.has(id) || !isSignInUrl(view.webContents.getURL(), providerOf(id))) return;
+    rec.signInPage = true;
+    debug('[account]', id, 'signed out: its page is a sign-in page');
+    pushAccounts();
+    tellSignedOut(id);
+  }, signInSettleDelay());
+  rec.signInTimer.unref?.();
 }
 
 function pollFeed(id, opts = {}) {
@@ -454,14 +584,16 @@ function pollFeed(id, opts = {}) {
       if (!feed) return setFeedState(id, rec, 'no feed (is the account signed in?)');
       setFeedState(id, rec, 'ok');
       const { fresh, retry } = mergeFeed(rec, feed, opts);
+      settleBanners(id, new Set(feed.entries.map((entry) => entry.id)));
       if (fresh.length) {
         const first = fresh[0];
         const text = [first.sender, first.subject].filter(Boolean).join(': ').replace(/\s+/g, ' ');
-        showToast(id, text + (fresh.length > 1 ? ` (+${fresh.length - 1} more)` : ''));
+        showToast(id, text + (fresh.length > 1 ? ` (+${fresh.length - 1} more)` : ''), first.email, fresh);
       }
       if (retry) setTimeout(() => {
         if (rec.mailboxRevision === revision) pollFeed(id, { retries: opts.retries - 1 });
       }, FEED_RETRY_MS);
+      readPictures(id).catch(() => {}); // the same pace again: what the Inbox page has filled in since is then at hand for the next banner
       updateBadge();
       pushAccounts();
     })
@@ -478,14 +610,20 @@ function pollFeed(id, opts = {}) {
     });
 }
 
-function showToast(id, body) {
+function showToast(id, body, sender, entries = null) {
   const acct = accountRecord(id);
   if (!acct) return;
   const plan = notificationPlan(acct.notify, settings.mutedUntil);
   if (!plan.sound && !plan.banner) return; // switched off for this account, or muted
   debug('[mail]', id, `sound:${plan.sound} banner:${plan.banner}`);
   if (plan.banner) {
-    notifier(id, acct.label, body || 'New mail', acct.avatar ? nativeImage.createFromDataURL(acct.avatar) : undefined, { silent: !plan.sound });
+    // The sender's picture where there is one, else the account's. Unless
+    // silent, the banner carries Windows' own notification sound.
+    const accountPicture = acct.avatar ? nativeImage.createFromDataURL(acct.avatar) : undefined;
+    // A feed lists the newest first: a click on the banner goes to the first of its messages.
+    const open = entries && entries.length ? messageUrl(entries[0], providerOf(id), mailboxSlot(id)) : null;
+    Promise.race([senderPicture(id, sender).catch(() => null), new Promise((resolve) => setTimeout(() => resolve(null), PICTURE_BUDGET_MS))])
+      .then((picture) => keepBanner(id, entries, notifier(id, accountTitle(acct), body || 'New mail', picture || accountPicture, { silent: !plan.sound, open })));
   } else {
     playSound();
   }
@@ -532,9 +670,15 @@ let muteMenu = (x, y) => {
   Menu.buildFromTemplate(items).popup({ window: win, x, y });
 };
 
+let showMaximized = false; // started out of sight with a maximized place remembered: the first time it comes in
+
 function focusApp(id) {
   if (win && !win.isDestroyed()) {
     if (win.isMinimized()) win.restore();
+    if (showMaximized && !win.isVisible()) {
+      showMaximized = false;
+      win.maximize(); // shows it too
+    }
     win.show();
     win.focus();
   }
@@ -581,6 +725,10 @@ function newRecord() {
     checkTimer: null,
     settleTimer: null,
     checkPaused: false, // it turned out to be signed out: no more checks until it is opened
+    signInPage: false, // its page is a sign-in page that stayed: signed out (see watchSignInPage)
+    signInTimer: null,
+    signedOutTold: false, // its being signed out has been said once already
+    banners: [], // the last few banners raised for it, to be taken back once their mail is read (see settleBanners)
     countKnown: false, // its count has been read at least once this session
     everLoaded: false,
     awayAsleep: false, // unloaded because the window was out of sight
@@ -645,6 +793,7 @@ function trackMailbox(id, wc) {
       updateBadge();
     }
   }
+  watchSignInPage(id);
   pushAccounts();
 }
 
@@ -676,6 +825,31 @@ function noteCompose(id, wc, url) {
   }, 700);
 }
 
+// Each account keeps its own zoom in its saved settings, and a view is given
+// it as it is made — so it holds across unloading and restarts. 100% is not
+// saved: it is what an account with no zoom of its own has.
+function applyZoom(id, wc) {
+  const zoom = accountRecord(id)?.zoom;
+  if (typeof zoom === 'number' && zoom > 0 && zoom !== 1 && !wc.isDestroyed()) wc.setZoomFactor(zoom);
+}
+
+let zoomSaveTimer = null;
+function setZoom(id, wc, factor) {
+  const acct = accountRecord(id);
+  if (!acct || !Number.isFinite(factor) || factor <= 0) return;
+  if (factor === 1) delete acct.zoom;
+  else acct.zoom = factor;
+  if (!wc.isDestroyed()) wc.setZoomFactor(factor);
+  debug('[zoom]', id, `${Math.round(factor * 100)}%`);
+  clearTimeout(zoomSaveTimer);
+  zoomSaveTimer = setTimeout(saveSettings, 800); // a wheel sends several notches at once
+  zoomSaveTimer.unref?.();
+}
+
+function stepZoom(id, wc, direction) {
+  setZoom(id, wc, zoomStep(accountRecord(id)?.zoom || 1, direction));
+}
+
 function attachView(id) {
   sessionFor(id);
   const view = new WebContentsView({
@@ -683,6 +857,7 @@ function attachView(id) {
   });
   view.setBackgroundColor('#141519'); // the app's own background, so loading into a dark-themed inbox doesn't flash white
   const wc = view.webContents;
+  applyZoom(id, wc); // before its first page
   wc.on('did-navigate', () => trackMailbox(id, wc));
   wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
     if (!isMainFrame) return;
@@ -712,7 +887,9 @@ function attachView(id) {
       pushAccounts();
     }
     if (providerOf(id).avatar) scheduleAvatarProbe(id);
+    schedulePictureRead(id);
     refreshEditableFocus(wc);
+    watchSignInPage(id);
   });
   wc.on('render-process-gone', () => {
     const rec = views.get(id);
@@ -740,8 +917,9 @@ function wakeView(id) {
   rec.signedIn = false;
   rec.rise = createRiseTracker(); // the first count this page reports is a baseline, not new mail
   rec.awayAsleep = false;
-  rec.checkPaused = false;
-  rec.everLoaded = true;
+    rec.checkPaused = false;
+    rec.signInPage = false; // a new page: whether it is a sign-in one is not known yet
+    rec.everLoaded = true;
   win.contentView.addChildView(rec.view);
   rec.view.setVisible(id === settings.activeId);
   layout();
@@ -749,17 +927,30 @@ function wakeView(id) {
   debug('[sleep]', id, 'loaded');
 }
 
-function loadAccount(id, rec) {
+function loadAccount(id, rec, url = startUrl(id)) {
   const view = rec.view;
   rec.loadFailed = false;
   rec.loading = true;
-  view.webContents.loadURL(startUrl(id)).catch((err) => {
+  view.webContents.loadURL(url).catch((err) => {
     if (rec.view !== view || rec.checking || view.webContents.isDestroyed()) return;
     if (err.code === 'ERR_ABORTED' && view.webContents.isLoadingMainFrame()) return;
     rec.loading = false;
     rec.loadFailed = true;
     pushAccounts();
   });
+}
+
+// A sign-in page is the account's own business. It opens in the account's
+// view — opened again first if it was closed — and never in a window of its
+// own, where it would leave a second copy of the mail behind it. The account
+// is switched to, so that the page is in front of the person signing in.
+function showInAccount(id, url) {
+  const rec = views.get(id);
+  if (!rec || removingAccounts.has(id)) return;
+  wakeView(id);
+  if (!rec.view || rec.view.webContents.isDestroyed()) return;
+  loadAccount(id, rec, url);
+  if (settings.activeId !== id) switchTo(id);
 }
 
 function disarmSleep(id) {
@@ -887,6 +1078,7 @@ function endCheckIn(id) {
     // is the last thing anyone wants (it is what puts passkey prompts on the
     // screen), so it waits for the user to open the account.
     rec.checkPaused = true;
+    tellSignedOut(id);
     debug('[doze]', id, 'signed out, waiting until opened');
   } else if (rec.checkSeen !== undefined) {
     const { count, fresh } = settleCheckIn(rec.count, rec.checkSeen, {
@@ -1008,6 +1200,7 @@ async function inUse(id) {
 
 function switchTo(id) {
   if (!accountRecord(id) || removingAccounts.has(id)) return;
+  if (findIn && accountIdFor(findIn) !== id) endFind({ refocus: false }); // the box belongs to the page in front
   ensureRecord(id); // never loaded this session (prefetch off)
   wakeView(id);
   settings.activeId = id;
@@ -1021,7 +1214,7 @@ function startAccounts() {
   if (DIAGNOSTIC === '--shot') {
     // A render-only run loads nothing. A preview settings file may say what
     // unread count to show for an account (previewCount); real settings never have it.
-    for (const acct of settings.accounts) views.set(acct.id, { ...newRecord(), count: Number(acct.previewCount) || 0 });
+    for (const acct of settings.accounts) views.set(acct.id, { ...newRecord(), count: Number(acct.previewCount) || 0, feedState: acct.previewSignedOut ? 'signed out' : undefined });
     return pushAccounts();
   }
   for (const acct of settings.accounts) ensureRecord(acct.id);
@@ -1114,6 +1307,179 @@ async function refreshAvatar(id) {
 }
 
 // ---------------------------------------------------------------------------
+// Senders' pictures (Gmail: its Inbox page shows one for a sender that has one)
+// ---------------------------------------------------------------------------
+
+// Read only, like the avatar probe. For every row of the Inbox list that is
+// showing a sender's picture: the address it belongs to, and where the picture
+// is. The markup is Gmail's, read off the page and from its own code on
+// 2026-12-06: a row is tr.zA, the sender's address sits in an [email] span,
+// and the picture — once Gmail has looked it up by that address — is the image
+// of the row's apU cell. Until then that image is a blank placeholder, and a
+// sender with no picture never gets one there. What the page has in that
+// place is only believed once it has been checked against the service's own
+// picture host. Should the markup change, nothing is found and banners keep
+// the account's picture.
+//
+// The page is read as it starts up, again with every feed poll while it is
+// open, and once more when a banner is waiting for a picture — a banner
+// often comes before the page has the new row, and the next one for the
+// same sender then finds the picture remembered.
+const PICTURES_SNIPPET = `(() => {
+  const out = { found: {}, rows: 0, blank: 0, all: 0, shape: '' };
+  const named = (el) => String(el.className || '').trim().split(/\\s+/).filter(Boolean).join('.');
+  let first = null;
+  for (const row of document.querySelectorAll('tr.zA')) {
+    out.all++;
+    const who = row.querySelector('[email]');
+    const cell = row.querySelector('td.apU');
+    const img = (cell && cell.querySelector('img')) || row.querySelector('img'); // the picture cell's, else the row's first
+    if (!who || !img) continue;
+    out.rows++;
+    const src = img.getAttribute('src') || '';
+    if (/^https?:\\/\\//.test(src) && !/cleardot\\.gif/.test(src)) out.found[(who.getAttribute('email') || '').toLowerCase()] = src;
+    else out.blank++;
+    if (!first) {
+      const place = img.closest('td');
+      first = img.tagName.toLowerCase() + '.' + named(img) + ' in ' + (place ? place.tagName.toLowerCase() + '.' + named(place) : 'no cell') + ', showing ' + (/^https?:\\/\\//.test(src) ? new URL(src).host : /^[a-z]+:/.exec(src)?.[0] || 'nothing');
+    }
+  }
+  out.shape = first ? first.slice(0, 160) : '';
+  return out;
+})()`;
+// After a page has loaded, look again over its first three minutes: Gmail fills the pictures in on its own time.
+const PICTURE_READ_DELAYS = [6000, 20000, 45000, 90000, 180000];
+const PICTURE_SOURCES = 500; // addresses whose picture place is remembered
+const PICTURE_IMAGES = 150; // and the pictures themselves, each a few KB, in memory only
+const PICTURE_NONE_MS = 2 * 60 * 1000; // how long "the page shows none for this sender" is believed
+const PICTURE_RETRY_MS = 10 * 60 * 1000; // a picture that could not be fetched is not asked for again at once
+const PICTURE_ASK_MS = 800; // a page may be closed before it answers
+const PICTURE_FETCH_MS = 1500;
+const PICTURE_BUDGET_MS = 1500; // a banner is never held back longer than this for a picture
+const pictureSources = new Map(); // address -> { src, asServed, failedAt? } | { none: true, at }
+const pictureImages = new Map(); // address -> data URL
+
+// A page that closes before it answers never answers at all (seen with the
+// test harness), so an ask is given its moment, and no more.
+const askPage = (wc, code, ms = PICTURE_ASK_MS) =>
+  Promise.race([wc.executeJavaScript(code, false).catch(() => null), new Promise((resolve) => setTimeout(() => resolve(null), ms))]);
+
+function notePictureSources(found, origin) {
+  if (!found || typeof found !== 'object') return 0;
+  let noted = 0;
+  for (const [raw, src] of Object.entries(found)) {
+    const address = cleanAddress(raw);
+    const url = senderPictureUrl(src, origin);
+    if (!address || !url) continue; // only the service's own picture host: what is in that place could be put there by a message
+    const known = pictureSources.get(address);
+    if (known && known.src === url) continue;
+    pictureSources.delete(address); // newest last, for when there are too many
+    pictureSources.set(address, { src: url, asServed: String(src), failedAt: 0 });
+    if (known && known.src !== url) pictureImages.delete(address); // another picture: fetch that one
+    noted++;
+  }
+  while (pictureSources.size > PICTURE_SOURCES) pictureSources.delete(pictureSources.keys().next().value);
+  return noted;
+}
+
+// Counts only — "Copy activity" is pasted into bug reports — and, when a read
+// found no picture, where in a row it looked: what tells a changed page from
+// one that has not filled its pictures in yet.
+function describePictureRead(seen, kept) {
+  if (!seen.rows) return seen.all ? `${seen.all} rows, none with both an address and a picture cell` : 'this page shows no Inbox rows';
+  const pictures = Object.keys(seen.found).length;
+  const counts = `${seen.rows} row${seen.rows === 1 ? '' : 's'}: ${pictures} with a picture${pictures > 1 ? ` (${new Set(Object.values(seen.found)).size} distinct)` : ''}, ${seen.blank} still blank; ${kept} newly kept`;
+  return pictures || !seen.shape ? counts : `${counts}. First row: ${seen.shape}`;
+}
+
+// Reads the pictures the account's Inbox page is showing now, so that they are
+// at hand later, when the page may be closed. Returns how many were new.
+// `asked`: a banner is waiting for one, which is when a read that found nothing is still worth a line.
+async function readPictures(id, asked = false) {
+  const rec = views.get(id);
+  const provider = rec && providerOf(id);
+  const wc = rec && rec.view ? rec.view.webContents : null;
+  if (!provider?.senderPicture || !wc || wc.isDestroyed() || removingAccounts.has(id)) return 0;
+  const page = webUrl(wc.getURL())?.origin; // only the service's own page is asked
+  if (!page || !provider.mailHosts.includes(hostOf(page))) return 0;
+  const seen = await askPage(wc, PICTURES_SNIPPET);
+  if (!seen || typeof seen !== 'object') return 0;
+  const kept = notePictureSources(seen.found, provider.senderPicture);
+  if (asked || kept) trace('picture read', describePictureRead(seen, kept));
+  return kept;
+}
+
+function schedulePictureRead(id) {
+  if (!providerOf(id).senderPicture) return;
+  for (const delay of PICTURE_READ_DELAYS) setTimeout(() => readPictures(id), delay);
+}
+
+// The picture itself, as a data URL, or null. Asked for in a size that stays
+// sharp on a banner; if that cut does not exist, as the page has it.
+async function fetchPicture(place) {
+  for (const url of [place.src, place.asServed]) {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), PICTURE_FETCH_MS);
+    try {
+      const res = await net.fetch(url, { redirect: 'error', signal: abort.signal }); // not the account's: a public picture
+      const type = (res.headers.get('content-type') || '').split(';')[0].toLowerCase();
+      if (!res.ok || !/^image\/(png|jpeg|gif|webp|bmp)$/.test(type)) continue;
+      const buf = Buffer.from(await res.arrayBuffer());
+      const picture = buf.length && buf.length <= 256 * 1024 ? nativeImage.createFromBuffer(buf) : null;
+      if (!picture || picture.isEmpty()) continue;
+      const { width } = picture.getSize();
+      return (width > 128 ? picture.resize({ width: 128 }) : picture).toDataURL();
+    } catch {
+      /* this cut did not come: the next is tried */
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+// The picture for a banner: the sender's, where the Inbox page has it — now,
+// or remembered from an earlier look — else null, and the banner shows the
+// account's. Never holds a banner back: its caller gives it a moment only.
+async function senderPicture(id, address) {
+  const rec = views.get(id);
+  const origin = rec && !removingAccounts.has(id) ? providerOf(id).senderPicture : null;
+  const who = cleanAddress(address);
+  if (!origin || !who) return null;
+  let place = pictureSources.get(who);
+  if (!place || (place.none && Date.now() - place.at > PICTURE_NONE_MS)) {
+    await readPictures(id, true);
+    place = pictureSources.get(who);
+  }
+  if (!place) {
+    place = { none: true, at: Date.now() };
+    pictureSources.set(who, place);
+    while (pictureSources.size > PICTURE_SOURCES) pictureSources.delete(pictureSources.keys().next().value);
+  }
+  // The domain only is noted: what "Copy activity" hands out is pasted into bug reports.
+  const from = who.slice(who.lastIndexOf('@') + 1);
+  if (place.none) {
+    trace('picture', from, rec.view ? 'the Inbox page shows none for this sender' : 'no page open to ask, and none remembered');
+    return null;
+  }
+  if (place.failedAt && Date.now() - place.failedAt < PICTURE_RETRY_MS) return null;
+  let image = pictureImages.get(who);
+  if (!image) {
+    image = await fetchPicture(place);
+    if (!image) {
+      place.failedAt = Date.now();
+      trace('picture', from, 'could not be fetched');
+      return null;
+    }
+    pictureImages.delete(who);
+    pictureImages.set(who, image);
+    while (pictureImages.size > PICTURE_IMAGES) pictureImages.delete(pictureImages.keys().next().value);
+  }
+  trace('picture', from, 'on the banner');
+  return nativeImage.createFromDataURL(image);
+}
+
+// ---------------------------------------------------------------------------
 // Page titles
 // ---------------------------------------------------------------------------
 
@@ -1155,11 +1521,14 @@ function onTitle(id, title) {
     return;
   }
   rec.signedIn = true;
+  rec.signedOutTold = false; // signed in again: the next time it ends is news
   rec.count = inbox.count;
   rec.countKnown = true;
   rec.countStale = false;
 
   if (provider.feed) {
+    // An Inbox is showing again after a sign-in: ask the feed now, so the mark does not wait for the next poll.
+    if (rec.feedState === 'signed out') pollFeed(id);
     if (rec.titleCount !== undefined && inbox.count > rec.titleCount) pollFeed(id, { retries: 2 });
     rec.titleCount = inbox.count;
   } else {
@@ -1193,6 +1562,33 @@ function setAccountPref(id, key, value) {
   saveSettings();
   pushAccounts();
   return acct.notify;
+}
+
+// What an account is called on a banner and on the icon's menu: its name where
+// it has one, else its address.
+function accountTitle(acct) {
+  return cleanName(acct.name) || acct.label;
+}
+
+// An account's name and its colour, as typed and picked in Settings. Either may
+// be left out to stay as it is; empty means "none". The address is not touched:
+// it is what tells the account apart, and what it signs in with.
+function describeAccount(id, change) {
+  const acct = accountRecord(id);
+  if (!acct || !change || typeof change !== 'object') return null;
+  if (change.name !== undefined) {
+    const name = cleanName(change.name);
+    if (name) acct.name = name;
+    else delete acct.name;
+  }
+  if (change.color !== undefined) {
+    const color = cleanColor(change.color);
+    if (color) acct.color = color;
+    else delete acct.color;
+  }
+  saveSettings();
+  pushAccounts();
+  return { name: cleanName(acct.name) || null, color: cleanColor(acct.color) };
 }
 
 async function removeAccount(id) {
@@ -1571,6 +1967,12 @@ function wireNavigation(wc) {
       openExternally(target, disposition === 'background-tab');
       return { action: 'deny' };
     }
+    // …except a sign-in page, which is no window's business but the account's.
+    if (kind === 'app' && isSignInUrl(target, provider)) {
+      trace('window.open', 'sign-in', 'in the account itself');
+      showInAccount(accountIdFor(wc), target);
+      return { action: 'deny' };
+    }
     // 'download' opens hidden: the window's only job is to start the download,
     // after which startDownload() closes it. 'app' and 'blank' open normally.
     const options = { autoHideMenuBar: true, backgroundColor: '#141519' };
@@ -1695,6 +2097,51 @@ function refreshEditableFocus(wc) {
   );
 }
 
+// Find in the page being looked at. The box is in the shell's own bar, the one
+// strip no account view covers; the looking itself is Chromium's, in the page.
+// Minimail passes the text along and reports where the page has got to.
+let findIn = null; // the page being searched
+let findText = '';
+
+function startFind(wc) {
+  if (!wc || wc.isDestroyed() || !win || win.isDestroyed()) return;
+  if (findIn !== wc) {
+    endFind({ refocus: false });
+    findIn = wc;
+    wc.once('destroyed', () => {
+      if (findIn === wc) endFind({ refocus: false });
+    });
+  }
+  win.webContents.focus(); // the box is part of the shell's own page
+  win.webContents.send('find:show');
+  if (findText) typeFind(findText);
+}
+
+function typeFind(text) {
+  findText = String(text || '');
+  if (!findIn || findIn.isDestroyed() || !win || win.isDestroyed()) return;
+  if (!findText) return win.webContents.send('find:result', { ordinal: 0, matches: 0 });
+  findIn.findInPage(findText, { forward: true, findNext: true, matchCase: false });
+}
+
+function stepFind(direction) {
+  if (!findIn || findIn.isDestroyed() || !findText) return;
+  findIn.findInPage(findText, { forward: direction !== 'backward', findNext: false, matchCase: false });
+}
+
+// The box goes, and what was found is no longer marked in the page. The focus
+// goes back to the page, unless it is on its way out of sight.
+function endFind({ refocus = true } = {}) {
+  const wc = findIn;
+  findIn = null;
+  findText = '';
+  if (wc && !wc.isDestroyed()) {
+    wc.stopFindInPage('clearSelection');
+    if (refocus) wc.focus();
+  }
+  if (win && !win.isDestroyed()) win.webContents.send('find:hidden');
+}
+
 function handleKey(event, input, wc) {
   if (input.type !== 'keyDown' || input.isAutoRepeat || wc.isDestroyed()) return;
   if (wc.getURL().startsWith('devtools:')) return;
@@ -1715,8 +2162,48 @@ function handleKey(event, input, wc) {
       toggleSidebar();
       event.preventDefault();
     }
+  } else if (ctrl && !input.alt && input.key === 'Tab') {
+    // The next account, or the previous one with Shift, in the sidebar's order.
+    if (settings.accounts.length > 1) {
+      const at = settings.accounts.findIndex((a) => a.id === settings.activeId);
+      switchTo(settings.accounts[(at + (input.shift ? -1 : 1) + settings.accounts.length) % settings.accounts.length].id);
+      event.preventDefault();
+    }
   } else if (wc === (settingsWin && settingsWin.webContents) || wc === (pickerWin && pickerWin.webContents)) {
     return; // Ctrl+R and the like do nothing in Settings or the picker: the account behind it is not what is being looked at
+  } else if (ctrl && !input.alt && !input.shift && key === 'f') {
+    // Find in the page being looked at — the mail window that has focus, else the active account.
+    const page = appChrome ? views.get(settings.activeId)?.view?.webContents : wc;
+    if (page && !page.isDestroyed()) {
+      startFind(page);
+      event.preventDefault();
+    }
+  } else if (input.alt && !ctrl && (input.key === 'ArrowLeft' || input.key === 'ArrowRight') && !appChrome) {
+    // Back and forward in the page being looked at, as in a browser.
+    const nav = wc.navigationHistory;
+    const back = input.key === 'ArrowLeft';
+    if (back ? nav.canGoBack() : nav.canGoForward()) {
+      if (back) nav.goBack();
+      else nav.goForward();
+      event.preventDefault();
+    }
+  } else if (ctrl && !input.alt && !input.shift && key === 'w') {
+    // As in a browser, Ctrl+W closes the window in front: a pop-out of its own, else the main one —
+    // which, with "keep running" on, only leaves the screen (see the icon next to the clock).
+    const owner = BrowserWindow.fromWebContents(wc) || win;
+    if (owner && !owner.isDestroyed()) {
+      owner.close();
+      event.preventDefault();
+    }
+  } else if (ctrl && !input.alt && !input.shift && (input.key === '=' || input.key === '+' || input.key === '-' || input.key === '0')) {
+    // Zoom the page being looked at — the mail window that has focus, else the active account.
+    const page = appChrome ? views.get(settings.activeId)?.view?.webContents : wc;
+    const accountId = page && accountIdFor(page);
+    if (accountId && !page.isDestroyed()) {
+      if (input.key === '0') setZoom(accountId, page, 1);
+      else stepZoom(accountId, page, input.key === '-' ? 'out' : 'in');
+      event.preventDefault();
+    }
   } else if (input.key === 'F5' || (ctrl && !input.shift && key === 'r')) {
     // Reload what the user is actually looking at: the focused mail window if
     // so, otherwise the active account (the shortcut was pressed in our chrome).
@@ -1740,12 +2227,138 @@ function handleKey(event, input, wc) {
 // Windows
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// The icon next to the clock
+// ---------------------------------------------------------------------------
+
+let tray = null;
+let quitting = false; // Quit was asked for: a window closing now is the app ending, not the window leaving the screen
+// The icon goes through a seam like the banners, so that a test run can stand one in
+// instead of putting an icon in the user's notification area.
+let trayMaker = () => (DIAGNOSTIC ? null : new Tray(trayIcon(0)));
+let trayLogo = null;
+
+function trayIcon(total) {
+  trayLogo = trayLogo || nativeImage.createFromPath(path.join(__dirname, 'shell', 'logo.png'));
+  return trayImage(trayLogo, settings.showBadge === false ? 0 : total, Math.round(16 * screen.getPrimaryDisplay().scaleFactor));
+}
+
+function createTray() {
+  if (tray || !trayMaker) return;
+  tray = trayMaker();
+  if (!tray) return;
+  tray.on('click', () => focusApp());
+  tray.on('double-click', () => focusApp());
+  tray.on('right-click', () => tray.popUpContextMenu(Menu.buildFromTemplate(trayMenu())));
+  updateTray();
+}
+
+function updateTray() {
+  if (!tray || tray.isDestroyed()) return;
+  const { total, stale } = unreadTotal();
+  tray.setImage(trayIcon(total));
+  tray.setToolTip(total ? `${APP_NAME} — ${stale ? '~' : ''}${formatCount(total)} unread` : APP_NAME);
+}
+
+// Made afresh each time it is opened, so that it says what is true then.
+function trayMenu() {
+  const items = settings.accounts.map((a) => ({ label: accountTitle(a), click: () => focusApp(a.id) }));
+  if (items.length) items.push({ type: 'separator' });
+  const now = Date.now();
+  const quiet = [];
+  if (isMuted(settings.mutedUntil)) quiet.push({ label: 'Turn notifications back on', click: () => setMute(0) }, { type: 'separator' });
+  for (const [minutes, text] of MUTE_CHOICES) quiet.push({ label: `Mute for ${text}`, click: () => setMute(now + minutes * 60000) });
+  quiet.push({ label: 'Mute until I turn it back on', click: () => setMute(MUTE_UNTIL_TURNED_OFF) });
+  items.push({ label: 'Notifications', submenu: quiet });
+  // A newer release, where one was heard of: the line opens its page, and does nothing else.
+  const release = releaseSummary();
+  if (release.state === 'available') items.push({ label: `${APP_NAME} ${release.available} is available`, click: () => openReleasePage() });
+  items.push({ label: 'Settings', click: () => { focusApp(); openSettings(); } }, { type: 'separator' }, { label: `Quit ${APP_NAME}`, click: () => app.quit() });
+  return items;
+}
+
+// What Windows does at login follows the switches; it is told again whenever one of them moves.
+function syncLoginItem() {
+  if (!app.isPackaged || DIAGNOSTIC) return;
+  app.setLoginItemSettings({ openAtLogin: !!settings.launchOnStartup, args: loginItemArgs(settings) });
+}
+
+// ---------------------------------------------------------------------------
+// New releases
+// ---------------------------------------------------------------------------
+
+// The one request Minimail makes that is not to a mail service. Through a seam,
+// so that a test run can answer for GitHub — and from a test run it is never
+// made.
+let releaseFetch = (url, options) => (DIAGNOSTIC ? Promise.reject(new Error('not from a test run')) : net.fetch(url, options));
+let releaseAsking = false;
+let releaseFirstAsk = null; // a minute into the run, and no sooner: the accounts are still loading before that
+let releaseHourly = null; // looks every hour whether the day has come round again
+
+const releaseTimeout = () => Number(process.env.MINIMAIL_RELEASE_MS) || 10000;
+const releaseStartDelay = () => Number(process.env.MINIMAIL_RELEASE_START_MS) || 60000;
+
+function releaseSummary() {
+  return describeUpdate(settings.update, { on: settings.checkUpdates !== false, current: app.getVersion(), checking: releaseAsking, now: Date.now() });
+}
+
+// Asks GitHub which release is the newest, unless it was asked not long ago.
+// `forced` is the "Check now" button, which waits for no day. With the switch
+// off it is never asked. Returns what Settings is told.
+async function askForRelease({ forced = false } = {}) {
+  if (settings.checkUpdates === false || releaseAsking) return releaseSummary();
+  const kept = keptState(settings.update);
+  if (!forced && !shouldCheck({ on: true, checkedAt: kept.checkedAt, failedAt: kept.failedAt }, Date.now())) return releaseSummary();
+  releaseAsking = true;
+  pushAccounts(); // so that Settings can say that it is asking
+  trace('update', 'ask', forced ? 'asked for by hand' : 'once a day');
+  let outcome;
+  try {
+    const response = await releaseFetch(RELEASES_URL, { ...requestOptions(`${APP_NAME}/${app.getVersion()}`), signal: AbortSignal.timeout(releaseTimeout()) });
+    if (!response.ok) outcome = { failed: `status ${response.status}` };
+    else {
+      const release = readRelease(await response.json());
+      outcome = release ? { answer: { ...release, newer: isNewer(release.version, app.getVersion()) } } : { failed: 'the answer was not a release' };
+    }
+  } catch (err) {
+    outcome = { failed: String((err && err.message) || err).slice(0, 80) };
+  }
+  releaseAsking = false;
+  settings.update = afterAsk(settings.update, outcome, Date.now());
+  saveSettings();
+  trace('update', outcome.answer ? (outcome.answer.newer ? 'newer' : 'newest') : 'failed', outcome.answer ? outcome.answer.version : outcome.failed);
+  pushAccounts();
+  return releaseSummary();
+}
+
+// Opens the page of the newer release in the browser: all Minimail does about
+// it. The page is the one that was kept with the answer, never one sent back.
+async function openReleasePage() {
+  const kept = keptState(settings.update);
+  if (!kept.available || !kept.page) return false;
+  await openInBrowser(kept.page);
+  trace('update', 'open', kept.page);
+  return true;
+}
+
+// Asks a minute into the run, then looks every hour whether the day has come
+// round again. Never from a test run, and never with the switch off.
+function scheduleReleaseCheck() {
+  clearTimeout(releaseFirstAsk);
+  clearInterval(releaseHourly);
+  releaseFirstAsk = releaseHourly = null;
+  if (DIAGNOSTIC || settings.checkUpdates === false) return;
+  releaseFirstAsk = setTimeout(() => askForRelease(), releaseStartDelay());
+  releaseHourly = setInterval(() => askForRelease(), 60 * 60 * 1000);
+}
+
 const TITLE_BAR = { color: '#17181c', symbolColor: '#c4c7cc', height: TITLEBAR_H };
 
 function createWindow() {
+  // Where the window was last put, if that is still a place a window can be. A test run starts from the usual size.
+  const placed = DIAGNOSTIC ? null : placeWindow(settings.winBounds, screen.getAllDisplays().map((display) => display.workArea));
   win = new BrowserWindow({
-    width: 1200,
-    height: 820,
+    ...(placed ? { x: placed.x, y: placed.y, width: placed.width, height: placed.height } : { width: 1200, height: 820 }),
     minWidth: 720,
     minHeight: 480,
     show: false,
@@ -1758,6 +2371,24 @@ function createWindow() {
   });
   win.setMenu(null);
   for (const ev of ['resize', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen']) win.on(ev, layout);
+  // Where the window is, kept as it is moved and resized, and saved once it has stopped.
+  let boundsSaveTimer = null;
+  const noteBounds = () => {
+    if (!win || win.isDestroyed()) return;
+    settings.winBounds = { ...win.getNormalBounds(), maximized: win.isMaximized() }; // the un-maximized place, so it comes back there
+    clearTimeout(boundsSaveTimer);
+    boundsSaveTimer = setTimeout(saveSettings, 800);
+    boundsSaveTimer.unref?.();
+  };
+  for (const ev of ['resize', 'move', 'maximize', 'unmaximize']) win.on(ev, noteBounds);
+  win.on('close', (event) => {
+    // With "keep running" on, the X and Ctrl+W only take the window out of sight: Minimail goes on
+    // checking for mail, the icon next to the clock is the way back in, and quitting is on its menu.
+    if (!quitting && settings.closeToTray && tray && !tray.isDestroyed()) {
+      event.preventDefault();
+      win.hide();
+    }
+  });
   win.on('closed', () => {
     win = null;
     app.quit(); // closing the main window closes the app, whatever popups are still open
@@ -1768,7 +2399,14 @@ function createWindow() {
   win.once('ready-to-show', () => {
     if (DIAGNOSTIC === '--bench') return;
     if (DIAGNOSTIC) win.showInactive();
-    else win.show();
+    else {
+      // Started by Windows with the window done away with (see loginItemArgs), it stays out of sight.
+      if (START_HIDDEN && settings.closeToTray && tray) showMaximized = !!placed?.maximized; // for when the icon brings it in
+      else {
+        if (placed?.maximized) win.maximize(); // it was maximized when it was last closed
+        win.show();
+      }
+    }
   });
 }
 
@@ -1813,8 +2451,8 @@ function openSettings() {
 async function fitSettings() {
   const target = settingsWin;
   if (!target || target.isDestroyed()) return;
-  // documentElement.scrollHeight is never less than the viewport; the body's bottom edge is the real content height.
-  const height = await target.webContents.executeJavaScript('Math.ceil(document.body.getBoundingClientRect().bottom)').catch(() => 0);
+  // The page under the title bar scrolls when there is more of it than fits: what the window has to hold is where its content ends.
+  const height = await target.webContents.executeJavaScript("(() => { const content = document.querySelector('.content') || document.body; return Math.ceil(content.getBoundingClientRect().bottom); })()").catch(() => 0);
   if (!settingsWin || settingsWin !== target || settingsWin.isDestroyed() || !height) return;
   settingsWin.setContentSize(540, Math.min(height, screen.getPrimaryDisplay().workAreaSize.height - 40));
 }
@@ -1852,12 +2490,13 @@ const ipcOn = (channel, fn) =>
     if (trusted(e)) fn(...args);
   });
 
-const PREF_KEYS = ['showBadge', 'prefetchAccounts', 'sleepAccounts', 'sleepWhenAway', 'dozeOthers', 'launchOnStartup'];
+const PREF_KEYS = ['showBadge', 'prefetchAccounts', 'sleepAccounts', 'sleepWhenAway', 'dozeOthers', 'launchOnStartup', 'closeToTray', 'startHidden', 'checkUpdates'];
 
 function setPref(key, value) {
   if (PREF_KEYS.includes(key) && typeof value === 'boolean') {
     settings[key] = value;
-    if (key === 'launchOnStartup' && app.isPackaged) app.setLoginItemSettings({ openAtLogin: value });
+    if ((key === 'launchOnStartup' || key === 'closeToTray' || key === 'startHidden') && app.isPackaged) syncLoginItem();
+    if (key === 'checkUpdates') scheduleReleaseCheck();
     if (key === 'showBadge') updateBadge();
     if (key === 'sleepAccounts' || key === 'sleepWhenAway' || key === 'dozeOthers') sleepPrefsChanged(key);
     saveSettings();
@@ -1901,6 +2540,10 @@ ipcOn('shell:add-account', (p) => providerMenu(Math.round(p.x), Math.round(p.y))
 ipcOn('shell:mute-menu', (p) => muteMenu(Math.round(p.x), Math.round(p.y)));
 ipcOn('window:open-settings', openSettings);
 ipcOn('window:fit-settings', fitSettings);
+// Find in page: the box in the shell's bar, for the page the main process is searching.
+ipcHandle('find:input', (text) => typeFind(text));
+ipcHandle('find:step', (direction) => stepFind(String(direction)));
+ipcHandle('find:close', () => endFind());
 // Only the shell's own page reports whether the window is in sight (the
 // Settings window carries the same bridge, and its being covered means nothing).
 ipcMain.on('shell:visibility', (e, visible) => {
@@ -1910,6 +2553,10 @@ ipcHandle('prefs:get', publicPrefs);
 ipcHandle('prefs:set', (p) => setPref(String(p.key), p.value));
 ipcHandle('mute:set', (until) => setMute(until));
 ipcHandle('account:set-pref', (p) => setAccountPref(String(p.id), String(p.key), p.value));
+ipcHandle('account:describe', (p) => describeAccount(String(p && p.id), p && p.change));
+// The newest release: asked for by hand, and its page opened.
+ipcHandle('update:check', () => askForRelease({ forced: true }));
+ipcHandle('update:open-page', () => openReleasePage());
 ipcHandle('app:version', () => app.getVersion());
 // The "Send email from" picker: what it is asking about, and its answer.
 ipcHandle('picker:open', () => (pickerWin && !pickerWin.isDestroyed() && pickerMailTo ? { to: pickerMailTo, accounts: pickerAccounts() } : null));
@@ -1961,6 +2608,28 @@ app.on('web-contents-created', (_e, wc) => {
     if (mouse.type !== 'mouseMove') lastInput.set(wc, Date.now());
     if (mouse.type === 'mouseUp') setTimeout(() => refreshEditableFocus(wc), 150); // focus follows the click
   });
+  // The Back and Forward buttons of a mouse come as commands on Windows.
+  wc.on('app-command', (_e, command) => {
+    if (command !== 'browser-backward' && command !== 'browser-forward') return;
+    const nav = wc.navigationHistory;
+    const back = command === 'browser-backward';
+    if (!(back ? nav.canGoBack() : nav.canGoForward())) return;
+    trace('navigation', back ? 'back' : 'forward', 'mouse button');
+    if (back) nav.goBack();
+    else nav.goForward();
+  });
+  // Ctrl and the wheel asks to zoom. Minimail's own parts keep their size; a mail page takes a step of its own.
+  wc.on('zoom-changed', (_e, direction) => {
+    if ([win, settingsWin, pickerWin].some((w) => w && !w.isDestroyed() && w.webContents === wc)) return wc.setZoomFactor(1);
+    const id = accountIdFor(wc);
+    if (!id || removingAccounts.has(id) || wc.isDestroyed()) return;
+    setTimeout(() => stepZoom(id, wc, direction), 0);
+    setTimeout(() => applyZoom(id, wc), 300); // should the page have taken a step of its own after that, this puts Minimail's back
+  });
+  // Where a find in this page has got to, for as long as it is the page being searched.
+  wc.on('found-in-page', (_e, result) => {
+    if (wc === findIn && win && !win.isDestroyed()) win.webContents.send('find:result', { ordinal: result.activeMatchOrdinal, matches: result.matches });
+  });
   if (DIAGNOSTIC === '--autotest' || DIAGNOSTIC === '--experiment') {
     wc.on('console-message', (details) => {
       if (details.level === 'warning' || details.level === 'error') debug('[renderer]', details.message);
@@ -1977,6 +2646,8 @@ if (!app.requestSingleInstanceLock()) {
 } else {
   app.on('second-instance', (_e, argv) => {
     if (DIAGNOSTIC) return;
+    // "Minimail --quit" is how an update asks a Minimail that keeps running past its window to end.
+    if ((argv || []).includes('--quit')) return app.quit();
     focusApp();
     const mailto = argWithMailTo(argv);
     if (mailto) mailToFromOutside(mailto);
@@ -1985,11 +2656,11 @@ if (!app.requestSingleInstanceLock()) {
     app.setAppUserModelId(APP_ID);
     loadSettings(); // before anything below: they decide what the login item should be
     armMuteExpiry(); // a mute set before this launch may run out while the app is open
-    if (app.isPackaged && !DIAGNOSTIC) {
-      registerMailClient().catch(() => {}); // Windows lists Minimail among its mail apps from now on
-      app.setLoginItemSettings({ openAtLogin: !!settings.launchOnStartup });
-    }
+    if (app.isPackaged && !DIAGNOSTIC) registerMailClient().catch(() => {}); // Windows lists Minimail among its mail apps from now on
+    syncLoginItem();
+    createTray();
     createWindow();
+    scheduleReleaseCheck();
     if (DIAGNOSTIC !== '--bench') startAccounts(); // the measurement rig loads accounts on its own timetable
     const mailto = argWithMailTo(process.argv);
     if (mailto && !DIAGNOSTIC) setTimeout(() => mailToFromOutside(mailto), 4000); // once the window has had time to come up
@@ -2040,10 +2711,37 @@ if (!app.requestSingleInstanceLock()) {
         },
         setAccountPref,
         setMute,
+        bannerOpened,
+        createTray,
+        trayMenu,
+        setTray(fn) {
+          trayMaker = fn;
+        },
+        askForRelease,
+        releaseSummary,
+        setReleaseFetch(fn) {
+          releaseFetch = fn;
+        },
+        releaseTimers() {
+          return [releaseFirstAsk, releaseHourly].filter(Boolean).length;
+        },
+        senderPicture,
+        readPictures,
       };
-      require(DIAGNOSTIC === '--bench' ? './bench' : './diagnostics').run(DIAGNOSTIC, target);
+      // A harness that cannot even be loaded must say so and end. Its own net
+      // against an error box is put up by its run(), which is never reached
+      // then: without this, the process would sit there, hidden, for good.
+      try {
+        require(DIAGNOSTIC === '--bench' ? './bench' : './diagnostics').run(DIAGNOSTIC, target);
+      } catch (err) {
+        console.log(`[harness] FAIL  ${DIAGNOSTIC}: the harness could not be loaded: ${String((err && err.stack) || err).slice(0, 600)}`);
+        process.exit(5);
+      }
     }
   });
   app.on('window-all-closed', () => app.quit());
-  app.on('before-quit', saveSettings);
+  app.on('before-quit', () => {
+    quitting = true;
+    saveSettings();
+  });
 }

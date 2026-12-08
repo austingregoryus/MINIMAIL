@@ -9,7 +9,14 @@
 //   MINIMAIL_BENCH_PLAN=linger    after an account unloads, how soon its memory is really back
 //   MINIMAIL_BENCH_PLAN=shot      the main window as a picture for the README: needs
 //                                 MINIMAIL_SHOT_OUT and captures the window offscreen
-//   MINIMAIL_BENCH_SHOW=1         also measure with the window shown (inactive) at the end
+//   MINIMAIL_BENCH_PLAN=senders   how the Inbox page marks a sender's picture, what it takes
+//                                 for the page to fill one in, and where they come from
+//   MINIMAIL_BENCH_SHOW=1         also measure with the window shown (inactive) at the end; the
+//                                 senders plan shows a page only with this set
+//   MINIMAIL_BENCH_LOG=<file>     say it to this file as well: for a run that has no console
+//   MINIMAIL_BENCH_CODE_DIR=<dir> senders: write every file of code the page loaded there
+//   MINIMAIL_BENCH_PATIENCE_MS=n  senders: wait that long first, looking every 20 seconds
+//   MINIMAIL_BENCH_STIMULI=1      senders: then a wheel turn and a pointer over the first row
 //   MINIMAIL_BENCH_SWITCHES=...   Chromium switches to try (see main.js)
 //   MINIMAIL_BENCH_BLOCK=a,b      also refuse these hosts (to see what a page costs without them)
 //
@@ -21,13 +28,20 @@
 // - its window is never shown and never takes focus, and toasts and sounds are
 //   switched off;
 // - every sign-in host is blocked outright, so no sign-in page — and no passkey
-//   or Hello prompt — can appear, however many times it runs.
+//   or Hello prompt — can appear, however many times it runs;
+// - an error thrown anywhere in it ends the run with a reason, instead of
+//   putting an error box on the screen for each one (2026-12-06: a listener
+//   here called an argument it was never given, and the user had to dismiss a
+//   storm of them by hand). Run it on a desktop of its own as well
+//   (kiwi-re\scripts\offscreen-desktop.ps1), and nothing it draws or raises
+//   can reach anyone;
+// - a listener of onResponseStarted is given the details and nothing else.
 //
 // Memory is sampled per process over a fixed timeline, so two runs are
 // comparable. Two numbers per process: the private working set (what Task
 // Manager's "Memory" column shows, and what the machine can really get back)
 // and the commit charge (everything the process holds, resident or pushed out).
-const { app, session, nativeImage, screen } = require('electron');
+const { app, BrowserWindow, session, nativeImage, screen, net } = require('electron');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -390,6 +404,355 @@ async function shotTimeline(target, accounts) {
   console.log(`[bench] saved ${out} (${picture.getSize().width}x${picture.getSize().height}); ${rects.length} region(s) of the mail page pixelated`);
 }
 
+// MINIMAIL_BENCH_PLAN=senders — how the Gmail page marks a sender's picture,
+// what it takes for the page to fill one in, and where they come from. For the
+// first Gmail account: an Inbox page drawn off screen and never shown; then a
+// wheel turn and a pointer over the first row; then — only while
+// MINIMAIL_BENCH_SHOW=1 is set, which is only safe on a desktop of its own —
+// the same page shown (inactive) and focused, and the app's own window. At
+// each step: how many senders have a picture, a letter, or a blank. At the end:
+// the shape of a few rows (structure only — no subject, name or address leaves
+// the page), the shape of the picture addresses (never the address itself),
+// whether such a picture can be fetched from the main process, and — read
+// through the debugger protocol, as a spectator — the shape of every request
+// the page made, which of its replies carry a picture address, and every error
+// its own code throws, with the code around it. Gmail's code is Google's, not
+// the user's: it is shown as it is.
+const SENDER_ROWS_SNIPPET = `(() => {
+  const quiet = (node) => {
+    const clone = node.cloneNode(true);
+    const walker = document.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
+    const texts = [];
+    while (walker.nextNode()) texts.push(walker.currentNode);
+    for (const t of texts) t.textContent = t.textContent.trim() ? '#' + t.textContent.trim().length : '';
+    return clone.outerHTML.replace(/\\s+/g, ' ').replace(/ (aria-label|alt|title|name|data-tooltip)="[^"]*"/g, ' $1="…"');
+  };
+  const shape = (u) => {
+    try {
+      const x = new URL(u, location.href);
+      const path = x.pathname.split('/').map((s) => (s.length > 28 ? s.slice(0, 5) + '~' + s.length : s)).join('/');
+      const query = [...x.searchParams].map(([k, v]) => k + '=' + (v.length > 20 ? '~' + v.length : v)).join('&');
+      return x.host + path + (query ? '?' + query : '');
+    } catch { return '(unparsable)'; }
+  };
+  const describeImg = (img, cells) => {
+    const chain = [];
+    for (let e = img, k = 0; e && k < 5; e = e.parentElement, k++) chain.push(e.tagName.toLowerCase() + (typeof e.className === 'string' && e.className ? '.' + e.className.trim().split(/\\s+/).join('.') : ''));
+    return {
+      src: shape(img.getAttribute('src') || ''),
+      cell: cells.indexOf(img.closest('td')),
+      attrs: [...img.attributes].map((a) => a.name).join(','),
+      loaded: img.complete && img.naturalWidth > 0 ? img.naturalWidth + 'x' + img.naturalHeight : 'not loaded',
+      chain: chain.join(' < '),
+    };
+  };
+  // Each row keeps the sender's picture in one cell. Until Gmail has decided
+  // what to show there, it holds a blank 1x1 placeholder.
+  const rows = [...document.querySelectorAll('tr.zA')];
+  const out = {
+    visibility: document.visibilityState, focus: document.hasFocus(), viewport: innerWidth + 'x' + innerHeight, rows: rows.length,
+    pictures: 0, letters: 0, placeholders: 0, withPicture: [], letterOnly: [], placeholder: [], again: [], full: [],
+  };
+  const bySender = new Map();
+  for (const row of rows) {
+    const who = row.querySelector('[email]');
+    const address = who ? (who.getAttribute('email') || '').toLowerCase() : '';
+    const cells = [...row.children];
+    const avatar = row.querySelector('td.apU');
+    const imgs = avatar ? [...avatar.querySelectorAll('img')] : [];
+    const real = imgs.filter((img) => !/cleardot\\.gif/.test(img.getAttribute('src') || ''));
+    const kind = real.length ? 'pictures' : imgs.length ? 'placeholders' : 'letters';
+    const src = real.length ? real[0].getAttribute('src') || '' : '';
+    const before = bySender.get(address);
+    if (before) {
+      before.rows++;
+      before.srcs.add(src);
+    } else {
+      bySender.set(address, { rows: 1, srcs: new Set([src]) });
+      out[kind]++;
+    }
+    const sample = {
+      shown: address.replace(/^[^@]+@/, '***@'),
+      kind,
+      rowClass: row.className,
+      rowAttrs: [...row.attributes].map((a) => a.name).join(','),
+      senderAttrs: who ? [...who.attributes].map((a) => a.name).join(',') : null,
+      imgs: imgs.map((img) => describeImg(img, cells)),
+      cells: cells.slice(0, 3).map((c) => quiet(c).slice(0, 600)),
+    };
+    const list = { pictures: 'withPicture', placeholders: 'placeholder', letters: 'letterOnly' }[kind];
+    if (out[list].length < (kind === 'pictures' ? 3 : 1)) out[list].push(sample);
+    if (real.length && out.full.length < 4 && /^https:\\/\\//.test(src)) out.full.push(src);
+  }
+  out.again = [...bySender].filter(([, v]) => v.rows > 1).slice(0, 6).map(([address, v]) => ({ shown: address.replace(/^[^@]+@/, '***@'), rows: v.rows, pictures: [...v.srcs].filter((s) => s).length }));
+  return out;
+})()`;
+
+const pictureRequests = new Map(); // "status shape" -> how many
+function shapeOf(url) {
+  try {
+    const u = new URL(url);
+    const path = u.pathname.split('/').map((s) => (s.length > 28 ? `${s.slice(0, 5)}~${s.length}` : s)).join('/');
+    const query = [...u.searchParams].map(([k, v]) => `${k}=${v.length > 20 ? `~${v.length}` : v}`).join('&');
+    return u.host + path + (query ? `?${query}` : '');
+  } catch {
+    return '(unparsable)';
+  }
+}
+function watchPictures(ses) {
+  // onResponseStarted, not onBeforeRequest: one listener per session owns each event, and onBeforeRequest already belongs to the sign-in block.
+  // Its listener is given the details and nothing else (electron.d.ts): on 2026-12-06 a call to a second argument that never came put an error box on the user's screen for every request.
+  ses.webRequest.onResponseStarted({ urls: ['*://*.googleusercontent.com/*', '*://*.clients6.google.com/*'] }, (details) => {
+    const shape = `${details.statusCode} ${shapeOf(details.url)}`;
+    pictureRequests.set(shape, (pictureRequests.get(shape) || 0) + 1);
+  });
+}
+
+// Not for anyone's eyes: what could name a person is cut down to its shape.
+const mask = (s) =>
+  String(s)
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, (m) => `***@${m.split('@')[1]}`)
+    .replace(/[A-Za-z0-9_-]{24,}/g, (m) => `~${m.length}`);
+// The structure of a stretch of markup, and nothing of its content, but for addresses carrying a picture.
+const skeleton = (s) =>
+  mask(s)
+    .replace(/"([^"]*)"/g, (m, v) => (/googleusercontent\.com/.test(v) ? `"${v}"` : '"…"'))
+    .replace(/>[^<]{3,}</g, '>…<');
+
+// The debugger protocol as a spectator: nothing is sent but "enable" and "give
+// me that". What is kept is the shape of each request, which failed, which
+// replies to a page's own requests carry a picture address, and every error
+// the page's own code throws, with where it threw.
+function watchRequests(wc) {
+  const unparsed = new Map(); // address -> where it was, for every script the page could not make sense of
+  const seen = { made: new Map(), failed: new Map(), carriers: new Map(), snippet: '', reported: [], errors: [], unparsed }; // shapes -> how many
+  const told = new Map(); // what the spectator was told, by kind
+  const addresses = new Map(); // requestId -> the shape of its address
+  const replies = new Map(); // requestId -> what a reply worth a look was to
+  const code = []; // the text of every script the page loaded
+  const codeFrom = []; // and where each came from
+  const sources = new Map(); // scriptId -> its text, once asked for
+  const bump = (map, key) => map.set(key, (map.get(key) || 0) + 1);
+  const send = (method, params) => wc.debugger.sendCommand(method, params).catch(() => ({}));
+  wc.debugger.attach('1.3');
+  wc.debugger.on('message', (_event, method, params) => {
+    bump(told, method);
+    seen.told = told;
+    try {
+      if (method === 'Network.requestWillBeSent') {
+        addresses.set(params.requestId, shapeOf(params.request.url));
+        bump(seen.made, `${params.request.method} ${addresses.get(params.requestId)}`);
+        if (/\/jserror\b/.test(params.request.url)) {
+          // What the page says went wrong, as words: it names its own jobs and its own code, never a person.
+          let said = params.request.postData || '';
+          try {
+            said = decodeURIComponent(said);
+          } catch {
+            /* already words */
+          }
+          seen.reported.push(said.slice(0, 900));
+        }
+      } else if (method === 'Network.loadingFailed') {
+        bump(seen.failed, `${params.errorText}${params.blockedReason ? ' (' + params.blockedReason + ')' : ''} ${addresses.get(params.requestId) || '?'}`);
+      } else if (method === 'Network.responseReceived') {
+        if (['XHR', 'Fetch', 'Document', 'Script'].includes(params.type)) replies.set(params.requestId, { what: `${params.type} ${addresses.get(params.requestId) || '?'}`, script: params.type === 'Script' });
+      } else if (method === 'Network.loadingFinished' && replies.has(params.requestId)) {
+        const { what, script } = replies.get(params.requestId);
+        replies.delete(params.requestId);
+        wc.debugger
+          .sendCommand('Network.getResponseBody', { requestId: params.requestId })
+          .then(({ body, base64Encoded }) => {
+            const text = base64Encoded ? Buffer.from(body, 'base64').toString('utf8') : body;
+            const at = text.indexOf('googleusercontent.com');
+            if (at < 0) return;
+            bump(seen.carriers, what);
+            if (!seen.snippet) seen.snippet = skeleton(text.slice(Math.max(0, at - 240), at + 160));
+          })
+          .catch(() => {});
+      } else if (method === 'Debugger.scriptParsed' && /^https?:/.test(params.url || '') && params.url !== wc.getURL() && params.url.split('#')[0] !== wc.getURL().split('#')[0]) {
+        // A file of code: it has an address of its own. A script written into the page itself carries the page's address, and what is in it is the user's: left alone.
+        send('Debugger.getScriptSource', { scriptId: params.scriptId }).then(({ scriptSource }) => {
+          if (!scriptSource) return;
+          codeFrom.push(params.url);
+          code.push(scriptSource);
+        });
+      } else if (method === 'Debugger.scriptFailedToParse' && !unparsed.has(params.url || '')) {
+        unparsed.set(params.url || '(inline)', `from ${params.startLine}:${params.startColumn} to ${params.endLine}:${params.endColumn}, context ${params.executionContextId}`);
+      } else if (method === 'Runtime.exceptionThrown') {
+        const detail = params.exceptionDetails || {};
+        const frames = ((detail.stackTrace && detail.stackTrace.callFrames) || []).slice(0, 4).map((f) => ({
+          in: `${f.functionName || '(anonymous)'} at ${shapeOf(f.url)}:${f.location ? f.location.lineNumber : f.lineNumber}:${f.location ? f.location.columnNumber : f.columnNumber}`,
+          scriptId: f.scriptId,
+          // A stack trace's frames carry their place directly; a paused frame keeps it under "location".
+          line: f.location ? f.location.lineNumber : f.lineNumber,
+          column: f.location ? f.location.columnNumber : f.columnNumber,
+        }));
+        const description = mask(String((detail.exception && (detail.exception.description || detail.exception.value)) || detail.text || '').slice(0, 500));
+        const key = description.slice(0, 160) + ' | ' + (frames[0] ? frames[0].in : '');
+        if (!seen.errors.some((e) => e.key === key)) seen.errors.push({ key, description, frames });
+      }
+    } catch {
+      /* a spectator never throws into what it watches */
+    }
+  });
+  // The text around a place in a script the page loaded.
+  seen.codeAt = async (frame, before = 700, after = 700) => {
+    if (!sources.has(frame.scriptId)) {
+      const { scriptSource } = await send('Debugger.getScriptSource', { scriptId: frame.scriptId });
+      sources.set(frame.scriptId, scriptSource || '');
+    }
+    const text = sources.get(frame.scriptId);
+    let at = 0;
+    for (const line of text.split('\n').slice(0, frame.line)) at += line.length + 1;
+    at += frame.column;
+    return at > 0 && at <= text.length ? text.slice(Math.max(0, at - before), at + after) : '(that place is not in a script the page loaded)';
+  };
+  // The text around the first places a script the page loaded has these words.
+  seen.codeAround = (needle, before = 700, after = 700, times = 2) => {
+    const found = [];
+    for (const text of code) {
+      for (let at = text.indexOf(needle); at >= 0 && found.length < times; at = text.indexOf(needle, at + needle.length)) found.push(text.slice(Math.max(0, at - before), at + after));
+    }
+    return found;
+  };
+  // With MINIMAIL_BENCH_CODE_DIR set, every file of code the page loaded is
+  // written there, to be read afterwards without another look: Google's code,
+  // which is nobody's private matter. Says how many.
+  seen.writeCode = () => {
+    const dir = process.env.MINIMAIL_BENCH_CODE_DIR;
+    if (!dir) return 0;
+    fs.mkdirSync(dir, { recursive: true });
+    code.forEach((text, n) => fs.writeFileSync(path.join(dir, `${String(n).padStart(3, '0')}.js`), text));
+    fs.writeFileSync(path.join(dir, 'from.json'), JSON.stringify(codeFrom, null, 1));
+    return code.length;
+  };
+  for (const domain of ['Network', 'Runtime', 'Debugger']) wc.debugger.sendCommand(`${domain}.enable`, {}).catch(() => {});
+  return seen;
+}
+
+async function senderPictures(target, accounts) {
+  const gmail = target.PROVIDERS.gmail;
+  // Whether an account is signed in is read from its feed, and the first answer
+  // lands a moment after its page starts: ask before that and the answer is
+  // "not yet" (seen 2026-12-06: a look that skipped every account).
+  const waiting = Date.now() + 40000;
+  while (Date.now() < waiting && accounts.some((acct) => providerOf(acct) === 'gmail' && target.views.get(acct.id) && !target.views.get(acct.id).feedState)) await sleep(500);
+  const entry = accounts.map((acct, index) => [index, acct]).find(([, acct]) => providerOf(acct) === 'gmail' && target.views.get(acct.id)?.feedState === 'ok');
+  if (!entry) return console.log('[bench] no Gmail account answered with a working feed');
+  const [i, acct] = entry;
+  const rec = target.views.get(acct.id);
+  const ses = session.fromPartition('persist:' + acct.id);
+  const slot = (rec.view && gmail.mailboxFromUrl(rec.view.webContents.getURL())) || acct.mailboxSlot || '0';
+  // Drawn off screen — to a bitmap nobody looks at — and never shown.
+  const page = new BrowserWindow({ show: false, width: 1280, height: 960, webPreferences: { session: ses, offscreen: true } });
+  page.webContents.setFrameRate(10);
+  const seen = watchRequests(page.webContents);
+  const started = Date.now();
+  await page.loadURL(gmail.urlForMailbox(slot)).catch(() => {});
+  const read = (wc) => wc.executeJavaScript(SENDER_ROWS_SNIPPET, false).catch((err) => ({ error: String(err).slice(0, 200) }));
+  const state = async (step, info) => {
+    const { rows = 0, pictures = 0, letters = 0, placeholders = 0 } = info || {};
+    console.log(
+      `[bench] ${step} at ${((Date.now() - started) / 1000).toFixed(1)}s: rows ${rows}, senders with a picture ${pictures}, with a letter ${letters}, still blank ${placeholders}, ` +
+        `page ${info.visibility}, focus ${info.focus}, errors thrown so far ${seen.errors.length}${info.error ? ' — ' + info.error : ''}`,
+    );
+    return pictures + letters > 0;
+  };
+  const cdp = (method, params) => page.webContents.debugger.sendCommand(method, params).catch(() => {});
+  // Where the first row's picture is, for the pointer.
+  const firstPicture = () =>
+    page.webContents
+      .executeJavaScript('(() => { const c = document.querySelector("tr.zA td.apU"); if (!c) return null; const r = c.getBoundingClientRect(); return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]; })()', false)
+      .catch(() => null);
+  await sleep(12000);
+  let filled = await state(`${accountKey(target, i)}, drawn off screen and never shown`, await read(page.webContents));
+  // With MINIMAIL_BENCH_PATIENCE_MS set, simply wait that long first, and look
+  // every 20 seconds: maybe the page fills the pictures in, only later.
+  const patience = Number(process.env.MINIMAIL_BENCH_PATIENCE_MS) || 0;
+  for (let waited = 0; !filled && waited < patience; waited += 20000) {
+    await sleep(20000);
+    filled = await state('… and left alone', await read(page.webContents));
+  }
+  if (!filled && process.env.MINIMAIL_BENCH_STIMULI === '1') {
+    // A wheel turn over the list and back, and the pointer resting on the first
+    // row's picture. No click: a click would open the conversation.
+    const spot = (await firstPicture()) || [300, 300];
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', x: spot[0] + 200, y: spot[1] + 200, deltaX: 0, deltaY: 120 });
+    await sleep(2500);
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', x: spot[0] + 200, y: spot[1] + 200, deltaX: 0, deltaY: -120 });
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: spot[0] + 200, y: spot[1] + 200 });
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: spot[0], y: spot[1] });
+    await sleep(7000);
+    filled = await state('… then after a wheel turn over the list and back, and the pointer on the first row', await read(page.webContents));
+  }
+  // Shown, from here on, only on a desktop of its own.
+  if (!filled && process.env.MINIMAIL_BENCH_SHOW === '1') {
+    page.showInactive();
+    await sleep(10000);
+    filled = await state('… then shown (inactive)', await read(page.webContents));
+    if (!filled) {
+      page.focus();
+      await sleep(8000);
+      filled = await state('… then shown and focused', await read(page.webContents));
+    }
+  }
+  if (filled) await sleep(3000); // let what has been decided finish arriving
+  const info = await read(page.webContents);
+  const full = (info && info.full) || [];
+  if (info) delete info.full;
+  console.log(`[bench] ${accountKey(target, i)}, the Inbox rows: ${JSON.stringify(info, null, 1)}`);
+  for (const [n, error] of seen.errors.slice(0, 6).entries()) {
+    console.log(`[bench] error ${n + 1} of the page's own: ${error.description.replace(/\s+/g, ' ')}`);
+    for (const frame of error.frames) console.log(`[bench]     ${frame.in}`);
+    if (error.frames[0]) console.log(`[bench]     the code there: ${mask(await seen.codeAt(error.frames[0], 500, 500)).replace(/\s+/g, ' ')}`);
+  }
+  for (const [n, text] of seen.reported.slice(0, 8).entries()) console.log(`[bench] error ${n + 1} as the page reported it: ${text.replace(/\s+/g, ' ').slice(0, 900)}`);
+  await sleep(2000); // the last files of code are still being handed over
+  const codeDir = process.env.MINIMAIL_BENCH_CODE_DIR;
+  const written = seen.writeCode();
+  console.log(`[bench] files of code the page loaded: ${written}${codeDir ? ` (written to ${codeDir})` : ''}`);
+  const couldNot = [...seen.unparsed];
+  const kinds = new Map();
+  for (const [url] of couldNot) {
+    const kind = /^data:/.test(url) ? 'a data: address' : /^blob:/.test(url) ? 'a blob: address' : url === '(inline)' ? 'written into the page' : /^https?:/.test(url) ? shapeOf(url).replace(/\?.*/, '') : 'something else';
+    kinds.set(kind, (kinds.get(kind) || 0) + 1);
+  }
+  console.log(`[bench] scripts the page could not make sense of: ${couldNot.length}`);
+  for (const [kind, count] of [...kinds].sort((a, b) => b[1] - a[1]).slice(0, 12)) console.log(`[bench]     ${String(count).padStart(4)}  ${kind}`);
+  for (const [url, where] of couldNot.slice(0, 4)) console.log(`[bench]     e.g. ${shapeOf(url)} — ${where}`);
+  page.destroy();
+
+  for (const src of full.slice(0, 3)) {
+    const tries = [['as served', src, ses], ['a 128px cut', src.replace(/=s\d+(-[a-z-]+)?$/i, '=s128'), ses], ['without the account', src, session.defaultSession]];
+    for (const [label, url, via] of tries) {
+      try {
+        const res = await net.fetch(url, { redirect: 'error', session: via });
+        const buf = Buffer.from(await res.arrayBuffer());
+        const size = buf.length ? nativeImage.createFromBuffer(buf).getSize() : { width: 0, height: 0 };
+        console.log(`[bench]   fetch ${label}: ${res.status} ${(res.headers.get('content-type') || '').split(';')[0]} ${buf.length} bytes ${size.width ? size.width + 'x' + size.height : 'not an image'}`);
+      } catch (err) {
+        console.log(`[bench]   fetch ${label}: failed — ${String(err).slice(0, 120)}`);
+      }
+    }
+  }
+  const list = (map, title, n = 70) => {
+    const rows = [...map].sort((a, b) => b[1] - a[1]);
+    console.log(`[bench] ${title}: ${rows.reduce((sum, [, count]) => sum + count, 0)} (${rows.length} shapes)`);
+    for (const [shape, count] of rows.slice(0, n)) console.log(`[bench]   ${String(count).padStart(3)}  ${shape}`);
+  };
+  list(seen.told, 'what the spectator was told, by kind', 40);
+  list(seen.made, 'requests the page made');
+  const aboutPeople = new Map();
+  for (const [shape, count] of seen.made) if (/people|ookup|contact|hovercard|photo|avatar/i.test(shape)) aboutPeople.set(shape, count);
+  list(aboutPeople, 'requests the page made that are about people (a lookup, a contact, a photo)', 30);
+  list(seen.failed, 'requests that failed');
+  list(seen.carriers, 'replies carrying a picture address', 12);
+  if (seen.snippet) console.log(`[bench] the structure around the first picture address in such a reply: ${seen.snippet}`);
+  const pictures = new Map();
+  for (const [shape, count] of pictureRequests) pictures.set(shape, (pictures.get(shape) || 0) + count);
+  list(pictures, 'picture requests answered (through the session)', 30);
+}
+
 async function measure(target) {
   // Nothing may reach the screen or the speakers.
   target.setNotifier(() => {});
@@ -417,6 +780,7 @@ async function measure(target) {
   const plan = process.env.MINIMAIL_BENCH_PLAN || 'purge';
   console.log(`[bench] electron ${process.versions.electron}, chromium ${process.versions.chrome}, ${accounts.length} account(s), plan ${plan}`);
   console.log(`[bench] switches: ${process.env.MINIMAIL_BENCH_SWITCHES || '(none)'}   extra hosts refused: ${extra.join(', ') || '(none)'}`);
+  if (plan === 'senders') for (const acct of accounts) watchPictures(session.fromPartition('persist:' + acct.id));
 
   const t0 = Date.now();
   for (const [i, acct] of accounts.entries()) {
@@ -426,6 +790,8 @@ async function measure(target) {
   }
   // How long until each page first shows its Inbox: what reloading it costs.
   // (What an "unload and check every few minutes" account would pay each time.)
+  if (plan === 'senders') return senderPictures(target, accounts);
+
   const seen = new Set();
   const firstInbox = setInterval(() => {
     for (const [i, acct] of accounts.entries()) {
@@ -515,11 +881,35 @@ async function measure(target) {
   console.log('[bench] ' + JSON.stringify(samples));
 }
 
+// A mistake inside a listener, a timer or a callback would otherwise bring up
+// a modal error box on the user's screen — one for each one. On 2026-12-06 a
+// listener in this rig threw on every request the page made, and the user had
+// to dismiss a storm of them by hand. So: say why, and end the run at once.
+function endOnMistake(what, err) {
+  console.log(`[bench] FAIL  ${what}: ${String((err && err.stack) || err).slice(0, 600)}`);
+  process.exit(5);
+}
+
 function run(_flag, target) {
   if (process.env.MINIMAIL_ALLOW_ACCOUNT_PAGES !== '1') {
     console.log('[bench] not run: this mode loads your real mail pages (in a hidden window, on a copy of the profile).');
     console.log('[bench] say so, then re-run with MINIMAIL_ALLOW_ACCOUNT_PAGES=1 and MINIMAIL_BENCH_PROFILE=<copy>.');
     return app.exit(0);
+  }
+  process.on('uncaughtException', (err) => endOnMistake('uncaught', err));
+  process.on('unhandledRejection', (err) => endOnMistake('unhandled rejection', err));
+  // Run where there is no console to write to — on a desktop of its own, say,
+  // where nothing it draws can reach anyone: say it to a file as well.
+  if (process.env.MINIMAIL_BENCH_LOG) {
+    const say = console.log;
+    console.log = (...args) => {
+      say(...args);
+      try {
+        fs.appendFileSync(process.env.MINIMAIL_BENCH_LOG, args.map(String).join(' ') + '\n');
+      } catch {
+        /* the file cannot be written: the console still has it */
+      }
+    };
   }
   // A run that throws must report why and exit, not sit there until the watchdog.
   measure(target)

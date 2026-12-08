@@ -68,12 +68,18 @@ const PROVIDERS = {
     isInboxUrl: isGmailInbox,
     mailHosts: ['mail.google.com'],
     hosts: ['mail.google.com', 'accounts.google.com'],
+    // Not a page of the service, but part of signing in: a sign-out starts
+    // here, on Google's main site, and comes straight back to the sign-in page
+    // (seen 2026-12-07, asked without a session). Clicked, it stays inside.
+    bridges: ['https://www.google.com/accounts/'],
     downloadSuffixes: ['googleusercontent.com'],
     // The one service that can be checked with its page closed: a feed that
     // accepts the account's own cookies. What makes auto-sleep possible.
     feed: { url: `${GMAIL_ORIGIN}/mail/feed/atom`, cookiesFor: GMAIL_ORIGIN },
     feedForMailbox: (slot) => slot === '0' ? `${GMAIL_ORIGIN}/mail/feed/atom` : `${gmailMailboxUrl(slot)}feed/atom`,
     avatar: true,
+    // Where the pictures its Inbox page gives senders live: read off the page, and fetched without the account.
+    senderPicture: 'https://lh3.googleusercontent.com',
     inbox: (title, url) => {
       if (!isGmailInbox(url)) return null;
       const count = parseInboxCount(title);
@@ -184,8 +190,51 @@ function classifyUrl(url, provider = PROVIDERS.gmail) {
   const labOrigins = [].concat(provider.testOrigin || []);
   const trustedTransport = (u.protocol === 'https:' && !u.port) || labOrigins.includes(u.origin);
   if (trustedTransport && (provider.hosts || []).includes(host)) return 'app';
+  if (trustedTransport && (provider.bridges || []).some((prefix) => u.href.startsWith(prefix))) return 'app';
   if (trustedTransport && (provider.downloadSuffixes || []).some(under)) return 'download';
   return 'external';
+}
+
+// Whether an address is one a service's account signs in through: a page on
+// one of the hosts Minimail keeps, but not one its mail is on — or one of the
+// bridges. Not the pages under /o/, where a service asks a person to let
+// another one in: those belong to that other one.
+function isSignInUrl(url, provider) {
+  const u = webUrl(url);
+  if (!u || /^\/o\//.test(u.pathname)) return false;
+  if ((provider.bridges || []).some((prefix) => u.href.startsWith(prefix))) return true;
+  const host = u.hostname.toLowerCase();
+  return (provider.hosts || []).includes(host) && !provider.mailHosts.includes(host);
+}
+
+// Where one message of a feed is, to open it in its account's own page. An
+// entry's id ends in the message's number, which the mail's own address writes
+// in hexadecimal after "#inbox/": that address is made where the service has
+// one for a mailbox. Failing that, the link the entry carries is taken when it
+// is a page of the service's mail — never its feed, never another site.
+// Neither: null, and a banner for it opens the account as it is.
+function messageUrl(entry, provider, slot) {
+  if (!entry || !provider) return null;
+  const tail = /:([1-9]\d*)$/.exec(String(entry.id || ''));
+  if (tail && typeof provider.urlForMailbox === 'function') {
+    return { url: `${provider.urlForMailbox(slot)}#inbox/${BigInt(tail[1]).toString(16)}`, by: 'the entry’s id' };
+  }
+  const link = String(entry.link || '');
+  const u = webUrl(link);
+  if (u && provider.mailHosts.includes(u.hostname.toLowerCase()) && !/\/feed(?:\/|$)/i.test(u.pathname) && classifyUrl(link, provider) === 'app') {
+    return { url: u.href, by: 'the feed’s own link' };
+  }
+  return null;
+}
+
+// Whether an account is signed out, from what the app has seen. Its feed
+// refusing it says so outright, and so does a check of its page that ended on a
+// sign-in page. So does its page being a sign-in page that stayed: main.js
+// waits a moment before it counts, because a session that is still good can
+// pass through the sign-in area on its way to the mail. Being offline, or a
+// service that is down, says nothing.
+function signedOut(rec) {
+  return !!rec && (rec.feedState === 'signed out' || rec.checkPaused === true || rec.signInPage === true);
 }
 
 function hexToHsl(hex) {
@@ -220,4 +269,4 @@ function accountColor(label, providerId, siblingIndex) {
   return `hsl(${h} ${Math.max(s, 8)}% ${l + shades[siblingIndex % shades.length]}%)`;
 }
 
-module.exports = { PROVIDERS, PROVIDER_ORDER, classifyUrl, webUrl, accountColor, composeQuery };
+module.exports = { PROVIDERS, PROVIDER_ORDER, classifyUrl, isSignInUrl, signedOut, messageUrl, webUrl, accountColor, composeQuery };

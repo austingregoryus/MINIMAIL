@@ -4,9 +4,11 @@
 //   --autotest    Offline smoke test in a throwaway profile: the shell bridge, the
 //                 IPC guards, view geometry, the account payload, the download toast.
 //   --experiment  Offline end-to-end flows against a lab on 127.0.0.1: downloads,
-//                 popups, link handling, compose windows, shortcuts, unread
+//                 popups, link handling, sign-in windows and bridges, compose windows, shortcuts, unread
 //                 counts and new-mail detection (title-based and feed-based),
-//                 auto-sleep, and leaving by closing the window.
+//                 a sender's picture on a banner, auto-sleep, and leaving by
+//                 closing the window. With MINIMAIL_EXPERIMENT_LOG=<file>, its
+//                 output goes to that file too (for a desktop of its own).
 //   --shot        Renders the shell (or, with SHOT=settings, the settings window)
 //                 from an isolated copy of the real settings; prints layout metrics
 //                 and writes a PNG (SHOT_OUT).
@@ -24,9 +26,10 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { app, BrowserWindow, session, nativeImage } = require('electron');
+const { app, BrowserWindow, session, nativeImage, screen, net } = require('electron');
 const { createRiseTracker, parseWebmailTitle, parseProtonTitle } = require('./parsers');
 const { composeQuery } = require('./providers');
+const { encodePngRect } = require('./png');
 const { mailClientEntries } = require('./mailclient');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -64,7 +67,8 @@ function checklist(tag) {
 // Leaves through the same door a user does — closing the window — and fails
 // loudly if the process is still alive afterwards: a leftover process holding
 // the single-instance lock would make the next launch appear to do nothing.
-async function quitLikeAUser(target, suite) {
+// `closer` is how the door is closed this time; by default the window's own.
+async function quitLikeAUser(target, suite, closer) {
   suite.check('every window but the main one is closed', BrowserWindow.getAllWindows().length === 1, windowList().join(' | '));
   const failed = suite.done() ? 1 : 0;
   const watchdog = setTimeout(() => {
@@ -72,7 +76,8 @@ async function quitLikeAUser(target, suite) {
     process.exit(3);
   }, 8000);
   const quitting = new Promise((resolve) => app.once('will-quit', resolve));
-  target.win.close();
+  if (closer) await closer();
+  else target.win.close();
   await quitting;
   clearTimeout(watchdog);
   app.exit(failed);
@@ -113,30 +118,99 @@ const escapeXml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').
 // Three stand-ins for real services. `localfeed` behaves like Gmail (a feed
 // that works with the page closed), `local` like Outlook/Yahoo/Proton (page
 // title only), and `localbare` additionally has no compose link, like Proton.
+//
+// `lab.feed.entries[].email` is who an entry is from (x@y.z unless set), and
+// with `lab.page.pictures` set to { address: picture address } the pages show
+// an Inbox list with Gmail's markup, one row per address: a sender whose
+// address is null there has Gmail's blank placeholder in the picture's place.
+
+// The rows of an Inbox list, with the markup Gmail uses (read off its page and
+// from its code on 2026-12-06): a row is tr.zA, the sender's address sits in
+// an [email] span, and the picture is the image of the row's apU cell. Kept
+// out of the page's layout, which other checks measure.
+const BLANK_PIXEL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+const inboxRows = (pictures) =>
+  '<table style="position:absolute;left:-9999px"><tbody>' +
+  Object.entries(pictures)
+    .map(([email, src]) =>
+      `<tr class="zA"><td class="PF xY PE"></td><td class="oZ-x3 xY"></td><td class="apU xY"><span class="aXw T-KT"><img class="T-KT-JX" src="${src || BLANK_PIXEL}"></span></td>` +
+      `<td class="yX xY"><span class="yP xX" email="${email}" name="x">x</span></td></tr>`,
+    )
+    .join('') +
+  '</tbody></table>';
+
 async function setupLab(target) {
-  const html = fs.readFileSync(path.join(__dirname, '..', 'test', 'download-page.html'));
-  const lab = { hits: [], feed: { count: 0, entries: [] } };
-  const server = http.createServer((req, res) => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'test', 'download-page.html'), 'utf8'); // text: the rows go into it
+  // A 20x12 picture: its size is how a check tells it was the one on a banner.
+  const pixels = Buffer.alloc(20 * 12 * 4);
+  for (let i = 0; i < pixels.length; i += 4) Buffer.from([0x2b, 0xb6, 0x73, 0xff]).copy(pixels, i); // the lab's colour
+  const lab = { hits: [], feed: { count: 0, entries: [] }, page: { pictures: null }, feedStatus: null, feedDown: false, picture: encodePngRect(20, 12, pixels) };
+  // Standing in for GitHub's answer to "which release is the newest?": `release`
+  // as GitHub lays that answer out, and what can go wrong with asking.
+  Object.assign(lab, { release: {}, releaseStatus: null, releaseDown: false, releaseHang: false, releaseRedirect: false, releaseHeaders: null });
+  const handler = (req, res) => {
     lab.hits.push({ path: req.url, at: Date.now() });
+    if (req.url === '/release-latest') {
+      lab.releaseHeaders = req.headers;
+      if (lab.releaseDown) return req.socket.destroy();
+      if (lab.releaseHang) return; // never answers
+      if (lab.releaseRedirect) {
+        res.writeHead(302, { location: '/inbox' });
+        return res.end();
+      }
+      res.writeHead(lab.releaseStatus || 200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(lab.release || {}));
+    }
     if (req.url === '/feed') {
-      res.writeHead(200, { 'content-type': 'application/atom+xml; charset=utf-8', 'cache-control': 'no-store' });
+      if (lab.feedDown) return req.socket.destroy(); // the service cannot be reached at all
+      res.writeHead(lab.feedStatus || 200, { 'content-type': 'application/atom+xml; charset=utf-8', 'cache-control': 'no-store' });
       return res.end(
         `<feed><title>Inbox</title><fullcount>${lab.feed.count}</fullcount>` +
-          lab.feed.entries.map((e) => `<entry><title>${escapeXml(e.subject)}</title><id>tag:lab,2004:${escapeXml(e.id)}</id><name>${escapeXml(e.sender)}</name><email>x@y.z</email></entry>`).join('') +
+          lab.feed.entries.map((e) => `<entry><title>${escapeXml(e.subject)}</title>${e.link ? `<link rel="alternate" href="${escapeXml(e.link)}" type="text/html"/>` : ''}<id>tag:lab,2004:${escapeXml(e.id)}</id><name>${escapeXml(e.sender)}</name><email>${escapeXml(e.email || 'x@y.z')}</email></entry>`).join('') +
           '</feed>',
       );
+    }
+    if (req.url === '/picture.png') {
+      res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' });
+      return res.end(lab.picture);
     }
     if (req.url === '/redirect-to-inbox' || req.url === '/redirect-away') {
       res.writeHead(302, { location: req.url === '/redirect-to-inbox' ? '/inbox' : 'https://outside.example.test/redirect' });
       return res.end();
     }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-    res.end(html);
-  });
+    res.end(lab.page.pictures ? html.replace('</body>', inboxRows(lab.page.pictures) + '</body>') : html);
+  };
+  const server = http.createServer(handler);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   lab.base = `http://127.0.0.1:${server.address().port}`;
   lab.url = (route, query) => `${lab.base}/${route}${query || ''}`;
-  lab.close = () => new Promise((resolve) => server.close(resolve));
+  // The same pages on a second address, standing for a service's sign-in area:
+  // as accounts.google.com is to mail.google.com — kept inside, but not where
+  // the mail is.
+  const signIn = http.createServer(handler);
+  await new Promise((resolve) => signIn.listen(server.address().port, '127.0.0.2', resolve));
+  lab.signIn = `http://127.0.0.2:${server.address().port}`;
+  // …and a third, under another name, for a site that is neither but that
+  // signing in passes through: as www.google.com is to accounts.google.com.
+  // One path of it is a bridge. (Still this machine: localhost is loopback.)
+  const bridgeSite = http.createServer(handler);
+  await new Promise((resolve) => bridgeSite.listen(0, '127.0.0.1', resolve));
+  lab.bridgeSite = `http://localhost:${bridgeSite.address().port}`;
+  const servers = [server, signIn, bridgeSite];
+  // Each says what it still holds, so a close that does not finish says which one; one that
+  // hangs on a connection is made to let go of it rather than hold the whole run.
+  lab.close = () => Promise.all(servers.map((s, i) => new Promise((resolve) => {
+    s.getConnections((_err, count) => console.log(`[lab] closing service ${i + 1} with ${count} connection(s) open`));
+    const giveUp = setTimeout(() => {
+      console.log(`[lab] service ${i + 1} still open after 3 s: letting go of what it holds`);
+      s.closeAllConnections();
+    }, 3000);
+    s.close(() => {
+      clearTimeout(giveUp);
+      resolve();
+    });
+  })));
 
   const shared = { mailHosts: ['127.0.0.1'], hosts: ['127.0.0.1'], testOrigin: lab.base, inbox: parseWebmailTitle, color: '#2bb673' };
   Object.assign(target.PROVIDERS, {
@@ -162,7 +236,9 @@ async function setupLab(target) {
     },
     // The lab page, read with Proton Mail's title parser.
     localproton: { ...shared, id: 'localproton', name: 'Local test service, Proton Mail titles', short: 'Local', start: lab.url('start'), inbox: parseProtonTitle },
-    localfeed: { ...shared, id: 'localfeed', name: 'Local test service with a feed', short: 'Local', start: lab.url('start'), feed: { url: lab.url('feed'), cookiesFor: lab.base } },
+    // Like Gmail, its pages can show a sender's picture, kept on the service's own address.
+    // …and with a sign-in area of its own, on the lab's second address, and a bridge on a third — a path signing in passes through that is neither.
+    localfeed: { ...shared, id: 'localfeed', name: 'Local test service with a feed', short: 'Local', start: lab.url('start'), feed: { url: lab.url('feed'), cookiesFor: lab.base }, senderPicture: lab.base, hosts: [...shared.hosts, '127.0.0.2'], bridges: [`${lab.bridgeSite}/bridge/`], testOrigin: [lab.base, lab.signIn, lab.bridgeSite] },
   });
   return lab;
 }
@@ -178,7 +254,7 @@ function enforceOffline() {
     if (guarded.has(ses)) return;
     guarded.add(ses);
     ses.webRequest.onBeforeRequest((details, callback) => {
-      if (/^(https?:\/\/127\.0\.0\.[12](?::\d+)?\/|file:|data:|blob:|about:|devtools:)/i.test(details.url)) return callback({});
+      if (/^(https?:\/\/(?:127\.0\.0\.[12]|localhost)(?::\d+)?\/|file:|data:|blob:|about:|devtools:)/i.test(details.url)) return callback({});
       offMachine.push(details.url.slice(0, 120));
       callback({ cancel: true });
     });
@@ -186,12 +262,36 @@ function enforceOffline() {
 }
 
 async function runOffline(target, body) {
+  // Run on a desktop of its own (scripts/offscreen-desktop.ps1 — where nobody's
+  // clicks reach the test window), the console reaches nobody. With
+  // MINIMAIL_EXPERIMENT_LOG=<file> every line is written to that file as well.
+  const logFile = process.env.MINIMAIL_EXPERIMENT_LOG;
+  if (logFile) {
+    const say = console.log;
+    console.log = (...args) => {
+      say(...args);
+      try {
+        fs.appendFileSync(logFile, `${args.map((a) => String(a)).join(' ')}\n`);
+      } catch {
+        /* nowhere left to say it */
+      }
+    };
+  }
   enforceOffline();
   const toasts = [];
   const sounds = [];
   const muteMenus = { mute: [] };
   const opened = [];
-  target.setNotifier((id, title, text, icon, opts) => toasts.push({ id, title, text, silent: !!opts.silent }));
+  // With the picture a banner carried, by its size: what tells the sender's from the account's.
+  // What a banner knows, and the way it is taken back: the real one comes back from the same seam.
+  target.setNotifier((id, title, text, icon, opts) => {
+    const banner = { id, title, text, silent: !!opts.silent, icon: icon ? `${icon.getSize().width}x${icon.getSize().height}` : null, open: opts.open || null, closed: false };
+    banner.close = () => {
+      banner.closed = true;
+    };
+    toasts.push(banner);
+    return banner;
+  });
   target.setSound(() => sounds.push(Date.now()));
   target.setMuteMenu((x, y) => muteMenus.mute.push({ x, y }));
   target.setOpener((url) => {
@@ -295,6 +395,7 @@ async function autotest(target) {
     await show({ ...fake({ label: 'Proton Mail', provider: 'proton' }), count: 3 });
     check('an unread update keeps focus on the same account button', await run("document.activeElement === document.querySelector('.acct')"));
     check('the hidden download toast cannot take focus', await run("document.getElementById('dl-open').focus(); document.activeElement.id !== 'dl-open'"));
+    check('the hidden find box cannot take focus either', await run("document.getElementById('find-text').focus(); document.activeElement.id !== 'find-text'"));
 
     await show(fake({ label: 'example@proton.me', provider: 'proton' })); // the usual Proton case: address known, never a photo
     a = await avatarOf('example@proton.me');
@@ -313,6 +414,30 @@ async function autotest(target) {
     a = await avatarOf('evil@example.com');
     const injected = await run(`!!document.querySelector('.acct img[src="x"]') || !!window.__pwned`);
     check('a "mark" that is not an outline is not put into the page', a && a.badge === 'P' && injected === false, JSON.stringify(a));
+
+    // --- a name and a colour, as given in Settings ------------------------------------------
+    await show({ ...fake({ label: 'example@proton.me', provider: 'proton' }), name: 'Work', ring: '#34a853' });
+    a = await run(`(() => {
+      const b = [...document.querySelectorAll('.acct')].find((el) => el.title.startsWith('Work'));
+      if (!b) return null;
+      return {
+        letter: [...b.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join(''),
+        ring: b.classList.contains('ring'), colour: getComputedStyle(b, '::after').borderTopColor,
+        title: b.title, badge: !!b.querySelector('.provider'),
+      };
+    })()`);
+    check('an account with a name and a colour shows the first letter of the name, its badge, and the colour as a ring', JSON.stringify(a) === JSON.stringify({ letter: 'W', ring: true, colour: 'rgb(52, 168, 83)', title: 'Work — example@proton.me (Proton Mail) (Ctrl+1)', badge: true }), JSON.stringify(a));
+    const named = await run(`window.minimail.describeAccount(${JSON.stringify(id)}, { name: '  Main   account ' })`);
+    const afterNaming = (await run('window.minimail.list()')).accounts.find((one) => one.id === id);
+    check('a name is kept as one line, and told to the sidebar; the address is not touched', JSON.stringify(named) === JSON.stringify({ name: 'Main account', color: null }) && afterNaming.name === 'Main account' && afterNaming.ring === null && typeof afterNaming.label === 'string', JSON.stringify({ named, name: afterNaming.name, ring: afterNaming.ring }));
+    const notAColor = await run(`window.minimail.describeAccount(${JSON.stringify(id)}, { color: 'not a colour' })`);
+    check('a colour not written "#rrggbb" is not kept, and the name is left alone', JSON.stringify(notAColor) === JSON.stringify({ name: 'Main account', color: null }), JSON.stringify(notAColor));
+    check('…and no account, no change', (await run(`window.minimail.describeAccount('no-such-account', { name: 'x' })`)) === null);
+    await run(`window.minimail.describeAccount(${JSON.stringify(id)}, { name: '' })`);
+
+    // --- the newest release: never asked for from a test run -----------------------------------
+    const releaseView = await run('window.minimail.checkForRelease()');
+    check('a test run asks nothing about the newest release, by its own timer or by hand', target.releaseTimers() === 0 && releaseView.state === 'failed' && releaseView.on === true && offMachine.length === 0, JSON.stringify(releaseView));
 
     await show([]); // leave the shell empty again for the checks below
     await run('window.minimail.list()').then((real) => wc.send('state:changed', real));
@@ -373,6 +498,7 @@ async function experiment(target) {
   const { check } = suite;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'minimail-downloads-'));
   process.env.MINIMAIL_DOWNLOADS_DIR = dir; // nothing an experiment downloads can touch the real Downloads folder
+  let quitWith = null; // set by the run where the window's own close is not the way out
 
   await runOffline(target, async ({ lab, toasts, sounds, opened, offMachine }) => {
     const state = () => target.win.webContents.executeJavaScript('window.minimail.list()');
@@ -416,32 +542,56 @@ async function experiment(target) {
 
     // --- downloads -------------------------------------------------------------------------
     const files = () => fs.readdirSync(dir).sort();
+    const doneFiles = () => files().filter((file) => !/\.crdownload$/i.test(file)); // without what is still being written
+    // Every step of every download, with its moment: where a slow one spends its time.
+    const downloadSteps = [];
+    wc.session.on('will-download', (_e, item) => {
+      const started = Date.now();
+      const note = (what) => downloadSteps.push(`"${item.getFilename().slice(0, 24)}" ${what} after ${Date.now() - started} ms`);
+      note(`began (${item.state}, ${item.getMimeType() || 'no type yet'}, ${item.getTotalBytes()} bytes expected)`);
+      item.on('updated', (_e, state) => note(`${state} (${item.state}, ${item.getReceivedBytes()} received)`));
+      item.once('done', (_e, state) => note(`done ${state} (${item.state})`));
+    });
+    // Each download is waited for (up to half a minute) and how long it took is
+    // said: one that is only slow must not read as one that never came.
+    const waitFor = async (done, ms = 30000) => {
+      const started = Date.now();
+      for (let i = 0; i < ms / 50 && !done(); i++) await sleep(50);
+      return Date.now() - started;
+    };
+    let took;
     await wc.executeJavaScript('popupBlob()');
     await sleep(500);
     console.log('[exp]   popup opened: ' + windowList().join(' | '));
-    await sleep(4000);
-    check('window.open(blob:) downloads the file', files().length === 1, files().join(', '));
+    took = await waitFor(() => doneFiles().length === 1);
+    console.log(`[exp]   the window.open(blob:) download was on disk after ${took} ms`);
+    await sleep(Math.max(0, 4000 - took)); // its hidden window is closed two seconds after the download starts
+    check('window.open(blob:) downloads the file', doneFiles().length === 1, files().join(', '));
     check('…and its hidden window is closed afterwards', BrowserWindow.getAllWindows().length === 1, windowList().join(' | '));
 
     await wc.executeJavaScript('anchorBlob("minimail-test-b.txt")');
-    await sleep(3000);
-    check('<a download> keeps its file name', files().includes('minimail-test-b.txt'), files().join(', '));
+    took = await waitFor(() => doneFiles().includes('minimail-test-b.txt'));
+    console.log(`[exp]   the <a download> download was on disk after ${took} ms`);
+    check('<a download> keeps its file name', doneFiles().includes('minimail-test-b.txt'), files().join(', '));
 
-    const before = files().length;
+    const before = doneFiles().length;
     await wc.executeJavaScript('navigateBlob()');
-    await sleep(3500);
-    check('a main-frame blob navigation becomes a download', files().length === before + 1, files().join(', '));
+    took = await waitFor(() => doneFiles().length === before + 1);
+    console.log(`[exp]   the main-frame blob navigation download was on disk after ${took} ms`);
+    check('a main-frame blob navigation becomes a download', doneFiles().length === before + 1, files().join(', '));
     check('…without navigating the page away', wc.getURL().endsWith('/start'), wc.getURL());
 
     await wc.executeJavaScript('anchorBlob("minimail-test-c.txt"); anchorBlob("minimail-test-c.txt")');
-    await sleep(3500);
-    check('two same-named downloads at once do not overwrite each other', files().includes('minimail-test-c.txt') && files().includes('minimail-test-c (1).txt'), files().join(', '));
+    took = await waitFor(() => doneFiles().includes('minimail-test-c.txt') && doneFiles().includes('minimail-test-c (1).txt'));
+    console.log(`[exp]   two downloads at once were on disk after ${took} ms`);
+    check('two same-named downloads at once do not overwrite each other', doneFiles().includes('minimail-test-c.txt') && doneFiles().includes('minimail-test-c (1).txt'), files().join(', '));
     const contents = fs.readFileSync(path.join(dir, 'minimail-test-c (1).txt'), 'utf8');
     check('…and both files have real contents', contents.includes('minimail-test-c.txt'), JSON.stringify(contents));
     check('no download shell windows are left behind', BrowserWindow.getAllWindows().length === 1, windowList().join(' | '));
+    for (const step of downloadSteps) console.log(`[exp]   download ${step}`);
     if (process.platform === 'win32') {
       await wc.executeJavaScript('anchorBlob("minimail-case.txt"); anchorBlob("MINIMAIL-CASE.TXT")');
-      check('case variants use separate download paths on Windows', await until(() => files().filter((file) => /^minimail-case.*\.txt$/i.test(file)).length === 2));
+      check('case variants use separate download paths on Windows', await until(() => doneFiles().filter((file) => /^minimail-case.*\.txt$/i.test(file)).length === 2));
     }
 
     // --- popups and links -------------------------------------------------------------------
@@ -603,6 +753,47 @@ async function experiment(target) {
     check('…and the switch shows the saved state', (await switches(rowIndex, 1)).on === false);
     await clickSwitch(rowIndex, 1);
     check('…and clicking again turns it back on', notifyOf(id).sound === true && (await switches(rowIndex, 1)).on === true);
+
+    // --- how Settings draws an account: as the sidebar does, from what the app sends -------------
+    // Accounts made up for this, put back afterwards.
+    const drawnAs = await sw.executeJavaScript(`(() => {
+      const base = { providerName: 'Gmail', providerColor: '#ea4335', color: '#2b6777', notify: { count: true, sound: true, banner: true } };
+      renderAccounts([
+        { ...base, id: 'drawn-photo', label: 'with@example.com', mark: 'M2 2h4v4H2z', avatar: 'data:image/png;base64,${lab.picture.toString('base64')}' },
+        { ...base, id: 'drawn-letter', label: 'letter@example.com', mark: 'M2 2h4v4H2z', avatar: null },
+        { ...base, id: 'drawn-outline', label: 'Gmail', mark: 'M2 2h4v4H2z', avatar: null },
+        { ...base, id: 'drawn-initial', label: 'Outlook', mark: null, avatar: null },
+        { ...base, id: 'drawn-injected', label: 'x@example.com', mark: '"><img src=x onerror=window.__pwned=1>', avatar: null },
+      ]);
+      return [...document.querySelectorAll('.acc-row')].map((row) => {
+        const shown = (selector) => { const el = row.querySelector(selector); return !!el && !el.hidden; };
+        return { photo: shown('.avatar img'), letter: shown('.avatar > span'), outline: shown('.avatar svg'), text: row.querySelector('.avatar > span').textContent, service: row.querySelector('.service').textContent };
+      });
+    })()`);
+    await sleep(300); // a data: picture is at once there, but the image still has to be decoded
+    const photoLoaded = await sw.executeJavaScript("(() => { const img = document.querySelector('.acc-row .avatar img'); return !!(img && !img.hidden && img.complete && img.naturalWidth > 0); })()");
+    check('Settings draws an account as the sidebar does: its photo where it has one, else the initial of its address', photoLoaded && JSON.stringify(drawnAs.slice(0, 2)) === JSON.stringify([
+      { photo: true, letter: false, outline: false, text: 'W', service: 'Gmail' },
+      { photo: false, letter: true, outline: false, text: 'L', service: 'Gmail' },
+    ]), JSON.stringify(drawnAs));
+    check('\u2026the service\u2019s outline until an address shows up, or its initial where the service has none', JSON.stringify(drawnAs.slice(2, 4)) === JSON.stringify([
+      { photo: false, letter: false, outline: true, text: 'G', service: '' },
+      { photo: false, letter: true, outline: false, text: 'O', service: '' },
+    ]), JSON.stringify(drawnAs.slice(2)));
+    check('\u2026and nothing of what arrives as an outline is taken for anything but drawing commands', drawnAs[4].outline === false && drawnAs[4].letter === true && !(await sw.executeJavaScript('!!window.__pwned')), JSON.stringify(drawnAs[4]));
+    // The window is sized to its whole page, words that arrive late included: the mail-app status is one of those.
+    // Two accounts, so that the page is shorter than the screen: at the screen's limit the check would say nothing.
+    await sw.executeJavaScript(`renderAccounts([{ id: 'drawn-letter', label: 'letter@example.com', providerName: 'Gmail', providerColor: '#ea4335', color: '#2b6777', mark: 'M2 2h4v4H2z', avatar: null }, { id: 'drawn-outline', label: 'Gmail', providerName: 'Gmail', providerColor: '#ea4335', color: '#ea4335', mark: 'M2 2h4v4H2z', avatar: null }])`);
+    await sleep(300);
+    await sw.executeJavaScript("showMailStatus({ supported: true, registered: true, default: false })");
+    await sleep(400);
+    const sized = await sw.executeJavaScript('({ bottom: Math.ceil(document.body.getBoundingClientRect().bottom), view: document.documentElement.clientHeight })');
+    const tallest = screen.getPrimaryDisplay().workAreaSize.height - 40; // never taller than the screen, less a margin
+    check('Settings is sized to its whole page, words that arrive late included', sized.view === Math.min(sized.bottom, tallest), JSON.stringify({ ...sized, tallest }));
+    await sw.executeJavaScript("showMailStatus({ supported: true, registered: false, default: false, dev: true })");
+    target.pushAccounts(); // the real accounts again
+    await sleep(400);
+    check('\u2026and the real accounts are back', (await sw.executeJavaScript('document.querySelectorAll(".acc-row").length')) === target.settings.accounts.length);
     target.settingsWin.close();
     await sleep(600);
 
@@ -792,6 +983,81 @@ async function experiment(target) {
     const stale = await account(feedId);
     check('the last Inbox count is marked stale when its page unloads', stale.count === 7 && stale.countStale && stale.asleep);
 
+    // --- a sender's picture on the banner, where the Inbox page shows one (Gmail) -------------
+    const bannersOf = () => toasts.filter((t) => t.id === feedId);
+    const entriesSoFar = lab.feed.entries;
+    const withNew = (entry, count) => ({ count, entries: [entry, ...entriesSoFar] });
+    // Three senders on the page: one with a picture, one without, and one with a picture that no banner asks for while the page is open.
+    lab.page.pictures = { 'shop@example.test': lab.url('picture.png'), 'plain@example.test': null, 'later@example.test': lab.url('picture.png') };
+    target.switchTo(feedId); // its page opens, and now shows a row for each of them
+    await until(() => target.views.get(feedId).loading === false);
+    await sleep(600);
+    const seenShop = bannersOf().length;
+    lab.feed = withNew({ id: '6', sender: 'Shop', subject: 'Sixth', email: 'shop@example.test' }, 14);
+    await until(() => bannersOf().length > seenShop);
+    const shop = bannersOf().at(-1);
+    check('a banner for a sender whose picture the Inbox page shows carries that picture', shop.text === 'Shop: Sixth' && shop.icon === '20x12', JSON.stringify(shop));
+    const seenPlain = bannersOf().length;
+    lab.feed = withNew({ id: '7', sender: 'Plain', subject: 'Seventh', email: 'plain@example.test' }, 15);
+    await until(() => bannersOf().length > seenPlain);
+    const plain = bannersOf().at(-1);
+    check('\u2026and one for a sender the page shows no picture for carries the account\u2019s (none here: no picture at all)', plain.text === 'Plain: Seventh' && plain.icon === null, JSON.stringify(plain));
+    target.switchTo(id);
+    target.sleepView(feedId); // the page is closed: what it showed is remembered
+    await sleep(400);
+    const seenAgain = bannersOf().length;
+    lab.feed = withNew({ id: '8', sender: 'Later', subject: 'Eighth', email: 'later@example.test' }, 16);
+    await until(() => bannersOf().length > seenAgain);
+    // Nothing asked for this sender's picture while its row was showing: the page is read again with every feed poll, and what it shows is remembered.
+    check('\u2026and a sender whose picture the page showed, but that no banner asked for, has it on a banner raised while the page is closed', bannersOf().at(-1).text === 'Later: Eighth' && bannersOf().at(-1).icon === '20x12', JSON.stringify(bannersOf().at(-1)));
+    // The same picture, but written into the page itself: not kept on the service's own picture host. (A page
+    // fetches whatever sits in that place, so anything else there would be asked for by the page, not the app.)
+    lab.page.pictures = { 'spoof@example.test': `data:image/png;base64,${lab.picture.toString('base64')}` };
+    target.switchTo(feedId);
+    await until(() => target.views.get(feedId).loading === false);
+    await sleep(600);
+    const seenSpoof = bannersOf().length;
+    lab.feed = withNew({ id: '9', sender: 'Spoof', subject: 'Ninth', email: 'spoof@example.test' }, 17);
+    await until(() => bannersOf().length > seenSpoof);
+    const spoof = bannersOf().at(-1);
+    check('\u2026while a picture kept anywhere but the service\u2019s own picture host is not taken', spoof.text === 'Spoof: Ninth' && spoof.icon === null, JSON.stringify(spoof));
+    // What each read of the Inbox page found is in the activity: the only way to
+    // see why a real page that should show pictures raises banners without them.
+    const readLines = target.activity.filter((line) => / picture read /.test(line)).map((line) => line.replace(/^\S+ picture read /, ''));
+    check('what each read of the Inbox page found is in the activity', readLines.includes('this page shows no Inbox rows') && readLines.includes('3 rows: 2 with a picture (1 distinct), 1 still blank; 0 newly kept') && readLines.at(-1) === '1 row: 0 with a picture, 1 still blank; 0 newly kept. First row: img.T-KT-JX in td.apU.xY, showing data:', readLines.slice(-3).join(' | '));
+    lab.page.pictures = null;
+
+    // --- a service's sign-in area is the account's own business -------------------------------
+    // On the lab's second address, as accounts.google.com is to mail.google.com:
+    // kept inside, but not where the mail is. A page that opens it as a window
+    // gets no window — the account itself goes there, switched to if it was not in front.
+    const feedPage = target.views.get(feedId).view.webContents;
+    const outsideBefore = opened.length;
+    const windowsBefore = BrowserWindow.getAllWindows().length;
+    target.switchTo(id); // …and from the background, as a page signs itself back in behind another account
+    const gotWindow = await feedPage.executeJavaScript(`!!window.open(${JSON.stringify(`${lab.signIn}/renew`)}, '_blank')`);
+    await until(() => feedPage.getURL().startsWith(lab.signIn));
+    check('a window a page opens for its service\u2019s sign-in area is no window: the account itself goes there', gotWindow === false && BrowserWindow.getAllWindows().length === windowsBefore && feedPage.getURL() === `${lab.signIn}/renew`, `${gotWindow}; ${BrowserWindow.getAllWindows().length - windowsBefore} more window(s); at ${feedPage.getURL()}`);
+    check('…and the account is switched to, so that the page is in front', target.settings.activeId === feedId, `active: ${target.settings.activeId}`);
+    check('…and nothing was handed to the browser, the activity saying where it went', opened.length === outsideBefore && target.activity.some((line) => /window\.open sign-in in the account itself$/.test(line)), JSON.stringify(opened.slice(outsideBefore)));
+    // A link to the same area, on the sign-in page itself, is a page of the service like any other.
+    await feedPage.executeJavaScript(`location.assign(${JSON.stringify(`${lab.signIn}/choose`)})`);
+    await until(() => feedPage.getURL() === `${lab.signIn}/choose`);
+    check('…and a link to the sign-in area stays in the account', opened.length === outsideBefore && BrowserWindow.getAllWindows().length === windowsBefore, JSON.stringify(opened.slice(outsideBefore)));
+    // A bridge the sign-in passes through — as Google's sign-out, on its main site — is on no list of the service's own pages, and yet stays inside too.
+    await feedPage.executeJavaScript(`location.assign(${JSON.stringify(`${lab.bridgeSite}/bridge/out`)})`);
+    await until(() => feedPage.getURL() === `${lab.bridgeSite}/bridge/out`);
+    check('…and a link to a bridge the sign-in passes through stays in the account', opened.length === outsideBefore, JSON.stringify(opened.slice(outsideBefore)));
+    const bridgeWindow = await feedPage.executeJavaScript(`!!window.open(${JSON.stringify(`${lab.bridgeSite}/bridge/back`)}, '_blank')`);
+    await until(() => feedPage.getURL() === `${lab.bridgeSite}/bridge/back`);
+    check('…and a window opened for one is no window either', bridgeWindow === false && BrowserWindow.getAllWindows().length === windowsBefore && opened.length === outsideBefore, `${bridgeWindow}; ${BrowserWindow.getAllWindows().length - windowsBefore} more window(s); at ${feedPage.getURL()}`);
+    // Any other page of that site is neither: a link in a message could lead there, so outside it goes.
+    const otherPage = await feedPage.executeJavaScript(`!!window.open(${JSON.stringify(`${lab.bridgeSite}/elsewhere`)}, '_blank')`);
+    await sleep(500);
+    check('…while a window opened for any other page of that site still goes to the browser', otherPage === false && opened.length === outsideBefore + 1 && opened.at(-1) === `${lab.bridgeSite}/elsewhere`, JSON.stringify(opened.slice(outsideBefore)));
+    target.switchTo(id);
+    target.sleepView(feedId);
+
     // --- dozing: a service with no feed, unloaded and checked out of sight (a switch) ---------
     const shell = (code) => target.win.webContents.executeJavaScript(code);
     const setPref = (key, value) => shell(`window.minimail.setPref(${JSON.stringify(key)}, ${value})`);
@@ -953,6 +1219,7 @@ async function experiment(target) {
     const dozeSwitch = await appSwitch('dozeOthers');
     check('Settings has a switch for unloading the other services', !!dozeSwitch && dozeSwitch.on === false && dozeSwitch.label.length > 10, JSON.stringify(dozeSwitch));
     check('…and one for unloading the account on screen when away', (await appSwitch('sleepWhenAway')).on === false, JSON.stringify(await appSwitch('sleepWhenAway')));
+    check('…and the two for running on past the window, both off', (await appSwitch('closeToTray')).on === false && (await appSwitch('startHidden')).on === false && /Keep running/.test((await appSwitch('closeToTray')).label) && /Start hidden/.test((await appSwitch('startHidden')).label), JSON.stringify([await appSwitch('closeToTray'), await appSwitch('startHidden')]));
     await sw2.executeJavaScript("document.getElementById('p-dozeOthers').click()");
     await sleep(400);
     check('…and they save what they are clicked to', target.settings.dozeOthers === true && (await appSwitch('dozeOthers')).on === true);
@@ -960,8 +1227,529 @@ async function experiment(target) {
     target.settingsWin.close();
     await sleep(600);
     for (const key of Object.keys(timings)) delete process.env[key];
+
+    // --- an account that has signed out: marked on its avatar, and said once --------------------
+    // A feed refuses an account that is not signed in. A service without a feed can only be seen
+    // to have landed on its sign-in page.
+    const order = target.settings.accounts.map((a) => a.id);
+    const railOf = (accountId) =>
+      shell(`(() => { const b = document.querySelectorAll('#accounts .acct')[${order.indexOf(accountId)}]; return { cls: b.className, mark: !!b.querySelector('.signed'), tip: b.title }; })()`);
+    const signedOutBanners = (accountId) => toasts.filter((t) => t.id === accountId && /^Signed out/.test(t.text));
+    const feedPageNow = () => target.views.get(feedId).view.webContents;
+    target.switchTo(feedId); // it is unloaded by now: open it
+    await until(() => onPage(feedPageNow()));
+    await setTitle(feedPageNow(), 'Inbox (7) | feeder@example.com - Local Mail'); // known by its address, as an account that has signed in before
+    target.switchTo(id); // …with another account in front, as there is when a session ends behind one
+    lab.feedStatus = 401;
+    await until(() => target.views.get(feedId).feedState === 'signed out');
+    const refused = await account(feedId);
+    const refusedRail = await railOf(feedId);
+    check('a feed that refuses the account marks its avatar signed out', refused.label === 'feeder@example.com' && refused.signedOut === true && /signed-out/.test(refusedRail.cls) && refusedRail.mark === true && /— signed out, select to sign in again/.test(refusedRail.tip), JSON.stringify({ refused, refusedRail }));
+    await sleep(2000); // more than one poll, in the lab’s brisk rhythm
+    const said = signedOutBanners(feedId);
+    check('…and says so with one silent banner, in the account’s name', said.length === 1 && said[0].silent === true && said[0].title === 'feeder@example.com', JSON.stringify(said));
+    lab.feedStatus = null;
+    await until(() => target.views.get(feedId).feedState === 'ok');
+    const backIn = await account(feedId);
+    check('…until it is signed in again', backIn.signedOut === false && (await railOf(feedId)).mark === false, JSON.stringify(backIn));
+    lab.feedDown = true;
+    await until(() => target.views.get(feedId).feedState === 'request failed');
+    const unreachable = await account(feedId);
+    check('a service that cannot be reached is not a signed-out account', unreachable.signedOut === false && (await railOf(feedId)).mark === false, JSON.stringify(unreachable));
+    lab.feedDown = false;
+    await until(() => target.views.get(feedId).feedState === 'ok');
+
+    // The page itself: on the sign-in area for good, it is signed out; passed through, it is not.
+    // (The Gmail stand-in is the one of the lab's services with a sign-in area.)
+    target.switchTo(gmailId);
+    const signInWc = wcOf(gmailId);
+    await until(() => onPage(signInWc));
+    await setTitle(signInWc, 'Inbox (7) | signer@example.com - Local Mail'); // known by its address, as an account that has signed in before
+    target.switchTo(id); // another account in front: a session that ends behind one is news, and gets its banner. (One that ends on the page being looked at does not, and whether this test window counts as looked at is not for a test to say.)
+    const offSignIn = async () => until(() => onPage(signInWc) && !signInWc.getURL().startsWith(lab.signIn));
+    process.env.MINIMAIL_SIGNIN_MS = '3000';
+    await signInWc.loadURL(`${lab.signIn}/renew`).catch(() => {});
+    await until(() => signInWc.getURL().startsWith(lab.signIn) && !signInWc.isLoading());
+    await signInWc.goBack(); // a session that is still good goes straight on
+    await offSignIn();
+    await sleep(3600);
+    check('a sign-in page that is only passed through is not a signed-out account', (await account(gmailId)).signedOut === false && signedOutBanners(gmailId).length === 0, JSON.stringify(await account(gmailId)));
+    process.env.MINIMAIL_SIGNIN_MS = '500';
+    await signInWc.loadURL(`${lab.signIn}/renew`).catch(() => {});
+    await until(() => target.views.get(gmailId).signInPage === true);
+    const staying = await account(gmailId);
+    check('a sign-in page that stays marks the avatar signed out, the same way', staying.signedOut === true && (await railOf(gmailId)).mark === true, JSON.stringify(staying));
+    const saidToo = signedOutBanners(gmailId);
+    check('…and says so once, here too', saidToo.length === 1 && saidToo[0].title === 'signer@example.com', JSON.stringify(saidToo));
+    await signInWc.reload();
+    await sleep(1800);
+    check('…only once, however often that page loads', signedOutBanners(gmailId).length === 1 && (await account(gmailId)).signedOut === true, JSON.stringify(signedOutBanners(gmailId)));
+    target.openSettings();
+    for (let i = 0; i < 60 && !target.settingsWin; i++) await sleep(100);
+    const sw3 = target.settingsWin.webContents;
+    for (let i = 0; i < 80 && !(await sw3.executeJavaScript('document.querySelectorAll(".acc-row").length').catch(() => 0)); i++) await sleep(100);
+    await sleep(400);
+    const rowShown = await sw3.executeJavaScript(`(() => { const row = [...document.querySelectorAll('.acc-row')].find((r) => r.querySelector('.name').textContent === 'signer@example.com'); const chip = row.querySelector('.avatar .signed'); return { marked: row.classList.contains('signed-out'), chip: !!chip && !chip.hidden, service: row.querySelector('.service').textContent }; })()`);
+    check('Settings says it on the account’s row, as the sidebar does', rowShown.marked && rowShown.chip && rowShown.service === 'Local — signed out. Choose the account in the sidebar to sign in.', JSON.stringify(rowShown));
+    target.settingsWin.close();
+    await sleep(600);
+    await signInWc.goBack();
+    await offSignIn();
+    await setTitle(signInWc, 'Inbox (30) | signer@example.com - Local Mail');
+    const signedInAgain = await account(gmailId);
+    check('signed in again, the mark goes from the avatar', signedInAgain.signedOut === false && (await railOf(gmailId)).mark === false, JSON.stringify(signedInAgain));
+    delete process.env.MINIMAIL_SIGNIN_MS;
+
+    // --- where the window is put is kept, for the next start -------------------------------------
+    const wasAt = target.win.getBounds();
+    target.win.setBounds({ x: wasAt.x + 60, y: wasAt.y + 40, width: wasAt.width - 100, height: wasAt.height - 60 });
+    await sleep(1500);
+    const kept = target.settings.winBounds;
+    check('a window that is moved and resized is put back the same way next time', !!kept && kept.x === wasAt.x + 60 && kept.y === wasAt.y + 40 && kept.width === wasAt.width - 100 && kept.height === wasAt.height - 60 && kept.maximized === false, JSON.stringify({ wasAt, kept }));
+    target.win.setBounds(wasAt);
+    await sleep(1200);
+
+    // --- the keys a browser has: back and forward, the next account, zoom ------------------------
+    target.switchTo(id);
+    const mineWc = wcOf(id);
+    await until(() => onPage(mineWc));
+    const key = async (source, keyCode, modifiers = []) => {
+      source.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+      source.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+      await sleep(450);
+    };
+    const at = mineWc.getURL();
+    const elsewhere = at.endsWith('/inbox') ? lab.url('start') : lab.url('inbox');
+    mineWc.focus();
+    await mineWc.executeJavaScript(`location.assign(${JSON.stringify(elsewhere)})`);
+    await until(() => onPage(mineWc) && mineWc.getURL() === elsewhere);
+    await key(mineWc, 'Left', ['alt']);
+    check('Alt+Left goes back in the page', await until(() => mineWc.getURL() === at), `${at} → ${mineWc.getURL()}`);
+    await key(mineWc, 'Right', ['alt']);
+    check('…and Alt+Right forward again', await until(() => mineWc.getURL() === elsewhere) && mineWc.getURL() === elsewhere, mineWc.getURL());
+    const nextOf = (accountId, step) => order[(order.indexOf(accountId) + step + order.length) % order.length];
+    await key(mineWc, 'Tab', ['control']);
+    check('Ctrl+Tab goes on to the next account', target.settings.activeId === nextOf(id, 1), `${id} → ${target.settings.activeId}; ${order.join(', ')}`);
+    const nowWc = wcOf(target.settings.activeId);
+    nowWc.focus();
+    await key(nowWc, 'Tab', ['control', 'shift']);
+    check('…and Ctrl+Shift+Tab back to the one before', target.settings.activeId === id, target.settings.activeId);
+
+    const zoomOf = (accountId) => target.settings.accounts.find((a) => a.id === accountId).zoom;
+    const near = (page, factor) => Math.abs(page.getZoomFactor() - factor) < 1e-9;
+    target.switchTo(id);
+    mineWc.focus();
+    await key(mineWc, '=', ['control']);
+    check('Ctrl+= zooms the page a step, kept for that account alone', near(mineWc, 1.1) && zoomOf(id) === 1.1, `${mineWc.getZoomFactor()} | ${zoomOf(id)}`);
+    await key(mineWc, '=', ['control']);
+    await key(mineWc, '-', ['control']);
+    check('…and Ctrl+- a step back down', near(mineWc, 1.1) && zoomOf(id) === 1.1, `${mineWc.getZoomFactor()} | ${zoomOf(id)}`);
+    await key(mineWc, '0', ['control']);
+    check('…while Ctrl+0 is the usual size again, which is no setting of the account’s', mineWc.getZoomFactor() === 1 && zoomOf(id) === undefined, `${mineWc.getZoomFactor()} | ${zoomOf(id)}`);
+    check('…and another account’s page was left at its own size', wcOf(protonId).getZoomFactor() === 1 && zoomOf(protonId) === undefined, `${wcOf(protonId).getZoomFactor()} | ${zoomOf(protonId)}`);
+    target.switchTo(feedId);
+    const zoomed = feedPageNow();
+    zoomed.focus();
+    await key(zoomed, '=', ['control']);
+    await key(zoomed, '=', ['control']);
+    target.switchTo(id);
+    target.sleepView(feedId);
+    await sleep(400);
+    target.switchTo(feedId);
+    const reopened = feedPageNow();
+    await until(() => onPage(reopened) && !target.views.get(feedId).loading);
+    check('a page unloaded and opened again comes back at its zoom', near(reopened, 1.25) && zoomOf(feedId) === 1.25, `${reopened.getZoomFactor()} | ${zoomOf(feedId)}`);
+    // Ctrl and the wheel asks to zoom; the request reaches the app as an event on the page.
+    // (A test cannot turn a real wheel: the event is made here, and the wheel is yours to try.)
+    reopened.emit('zoom-changed', {}, 'in');
+    await sleep(900);
+    check('Ctrl and the wheel take the same steps', near(reopened, 1.5) && zoomOf(feedId) === 1.5, `${reopened.getZoomFactor()} | ${zoomOf(feedId)}`);
+    const shellPage = target.win.webContents;
+    shellPage.setZoomFactor(1.5);
+    shellPage.emit('zoom-changed', {}, 'in');
+    await sleep(600);
+    check('…while Minimail’s own bar keeps its size', shellPage.getZoomFactor() === 1, String(shellPage.getZoomFactor()));
+    reopened.focus();
+    await key(reopened, '0', ['control']);
+    const saidAll = toasts.filter((t) => /^Signed out/.test(t.text));
+    check('no account was said to be signed out more than once in all', new Set(saidAll.map((t) => t.id)).size === saidAll.length, JSON.stringify(saidAll));
+
+    // --- a banner’s message: opened by a click, and the banner taken back once it is read ---------------
+    // Gmail is the one service whose banners know their messages: they come from its feed.
+    const feedNow = () => target.views.get(feedId).view.webContents;
+    target.switchTo(feedId);
+    const shownPage = feedNow();
+    await until(() => onPage(shownPage));
+    await shownPage.loadURL(lab.url('inbox')).catch(() => {});
+    await until(() => shownPage.getURL() === lab.url('inbox') && onPage(shownPage));
+    target.switchTo(id); // …with another account in front, as there is when a banner is clicked
+    const message = `${lab.url('inbox')}#inbox/a`;
+    const raised = bannersFor(feedId).length;
+    lab.feed = { count: 18, entries: [{ id: '10', sender: 'Linky', subject: 'Tenth', email: 'link@example.test', link: message }, ...lab.feed.entries] };
+    await until(() => bannersFor(feedId).length > raised);
+    const linky = bannersFor(feedId).at(-1);
+    check('a banner carries the address of its message, taken from the feed', linky.text === 'Linky: Tenth' && !!linky.open && linky.open.url === message && linky.open.by === 'the feed’s own link', JSON.stringify(linky));
+    target.bannerOpened(feedId, linky.open);
+    check('clicking it opens the message in its account, which comes in front', await until(() => shownPage.getURL() === message) && target.settings.activeId === feedId, `${target.settings.activeId}; ${shownPage.getURL()}`);
+    const afterClick = await account(feedId);
+    check('…as a move inside the page, which does not load again', feedNow() === shownPage && afterClick.loading === false && afterClick.asleep === false, JSON.stringify(afterClick));
+    check('…and the activity says where the address came from', target.activity.some((line) => /banner open the feed’s own link$/.test(line)), target.activity.filter((line) => / banner /.test(line)).slice(-3).join(' | '));
+    target.switchTo(id);
+    target.sleepView(feedId);
+    await sleep(400);
+    target.bannerOpened(feedId, linky.open);
+    await until(() => target.views.get(feedId).view && onPage(feedNow()) && feedNow().getURL().endsWith('#inbox/a'));
+    check('…and when the account was unloaded, its page opens on the message', target.settings.activeId === feedId && !!target.views.get(feedId).view && feedNow().getURL() === message, target.views.get(feedId).view ? feedNow().getURL() : 'no page');
+
+    const ninth = bannersFor(feedId).find((t) => t.text === 'Spoof: Ninth');
+    target.switchTo(id);
+    lab.feed = { count: 17, entries: lab.feed.entries.filter((e) => e.id !== '10') }; // read
+    await until(() => linky.closed === true);
+    check('once its message has been read, the banner is taken back', linky.closed === true && !!ninth && ninth.closed === false, JSON.stringify({ read: linky.closed, unread: ninth && ninth.closed }));
+    const beforeTwo = bannersFor(feedId).length;
+    lab.feed = { count: 19, entries: [{ id: '12', sender: 'Dee', subject: 'Twelfth', email: 'dee@example.test' }, { id: '11', sender: 'Cy', subject: 'Eleventh', email: 'cy@example.test' }, ...lab.feed.entries] };
+    await until(() => bannersFor(feedId).length > beforeTwo);
+    const both = bannersFor(feedId).at(-1);
+    check('a banner for several messages has no one message to open', both.text === 'Dee: Twelfth (+1 more)' && both.open === null, JSON.stringify(both));
+    target.bannerOpened(feedId, both.open);
+    await sleep(500);
+    check('…so a click brings the account in front, and sends no page anywhere', target.settings.activeId === feedId && feedNow().getURL() === message, feedNow().getURL());
+    target.switchTo(id);
+    lab.feed = { count: 18, entries: lab.feed.entries.filter((e) => e.id !== '12') }; // one of the two read
+    await sleep(2500);
+    check('a banner for several messages stays while any of them is unread', both.closed === false, String(both.closed));
+    lab.feed = { count: 17, entries: lab.feed.entries.filter((e) => e.id !== '11') };
+    await until(() => both.closed === true);
+    check('…and is taken back once the last of them is', both.closed === true, String(both.closed));
+
+    // Where a service has an address for each mailbox, the message’s own number makes the address: Gmail’s way.
+    target.PROVIDERS.gmail.urlForMailbox = () => lab.url('inbox');
+    const byIdBefore = bannersFor(gmailId).length;
+    const noLinkBefore = bannersFor(feedId).length;
+    lab.feed = { count: 18, entries: [{ id: '13', sender: 'Bo', subject: 'Thirteenth', email: 'bo@example.test' }, ...lab.feed.entries] };
+    await until(() => bannersFor(gmailId).length > byIdBefore && bannersFor(feedId).length > noLinkBefore);
+    const byId = bannersFor(gmailId).at(-1);
+    check('where the service has an address for each mailbox, the message’s number in the entry’s id makes it', byId.text === 'Bo: Thirteenth' && !!byId.open && byId.open.url === `${lab.url('inbox')}#inbox/d` && byId.open.by === 'the entry’s id', JSON.stringify(byId));
+    check('…and without that, and with no link either, a click opens the account as it is', bannersFor(feedId).at(-1).open === null, JSON.stringify(bannersFor(feedId).at(-1)));
+    const outsideBefore2 = opened.length;
+    const beforeOut = bannersFor(feedId).length;
+    lab.feed = { count: 19, entries: [{ id: '14', sender: 'Eve', subject: 'Fourteenth', email: 'eve@example.test', link: 'https://outside.example.test/track' }, ...lab.feed.entries] };
+    await until(() => bannersFor(feedId).length > beforeOut);
+    check('a link in the feed to another site is not taken for the message', bannersFor(feedId).at(-1).open === null && opened.length === outsideBefore2, JSON.stringify(bannersFor(feedId).at(-1)));
+    delete target.PROVIDERS.gmail.urlForMailbox;
+
+    // --- Ctrl+F: find in the page being looked at --------------------------------------------------
+    target.switchTo(id);
+    const searchWc = wcOf(id);
+    await until(() => onPage(searchWc));
+    await searchWc.executeJavaScript("(() => { let p = document.getElementById('find-me'); if (!p) { p = document.createElement('p'); p.id = 'find-me'; p.textContent = 'alpha beta gamma alpha delta alpha'; document.body.appendChild(p); } return 1; })()");
+    searchWc.focus();
+    await key(searchWc, 'F', ['control']);
+    await sleep(500);
+    const boxState = () =>
+      shell("(() => { const box = document.getElementById('find'); return { shown: box.classList.contains('show'), inert: box.inert, focused: document.activeElement ? document.activeElement.id : '', count: document.getElementById('find-count').textContent, none: box.classList.contains('none'), text: document.getElementById('find-text').value }; })()");
+    const typeInto = async (text) => {
+      await shell(`(() => { const input = document.getElementById('find-text'); input.value = ${JSON.stringify(text)}; input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+      await sleep(800);
+    };
+    const pressIn = async (name, shiftKey = false) => {
+      await shell(`(() => { const input = document.getElementById('find-text'); input.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(name)}, shiftKey: ${shiftKey}, bubbles: true, cancelable: true })); })()`);
+      await sleep(600);
+    };
+    // What find marks in the page is Chromium's own overlay, which no script in the page can see: the page is
+    // captured before, during and after, and compared pixel for pixel.
+    const pagePixels = async () => {
+      for (let i = 0; i < 6; i++) {
+        const image = await searchWc.capturePage().catch(() => null);
+        if (image && !image.isEmpty()) return image.toBitmap();
+        await sleep(300);
+      }
+      return null;
+    };
+    const differing = (a, b) => {
+      if (!a || !b || a.length !== b.length) return -1;
+      let n = 0;
+      for (let i = 0; i < a.length; i += 4) if (a[i] !== b[i] || a[i + 1] !== b[i + 1] || a[i + 2] !== b[i + 2]) n++;
+      return n;
+    };
+    let finder = await boxState();
+    check('Ctrl+F brings up a find box in the title bar, ready to type', finder.shown && finder.inert === false && finder.focused === 'find-text', JSON.stringify(finder));
+    const barePage = await pagePixels();
+    await typeInto('alpha');
+    finder = await boxState();
+    check('what is typed is looked for in the page, and the box says how much it found', finder.count === '1 of 3' && finder.none === false, JSON.stringify(finder));
+    const whileFinding = await pagePixels();
+    check('…and the matches are marked in the page', differing(barePage, whileFinding) > 0, `${differing(barePage, whileFinding)} of ${barePage ? barePage.length / 4 : 0} pixels differ`);
+    await pressIn('Enter');
+    check('Enter goes on to the next match', (await boxState()).count === '2 of 3', JSON.stringify(await boxState()));
+    await pressIn('Enter', true);
+    check('…and Shift+Enter back to the one before', (await boxState()).count === '1 of 3', JSON.stringify(await boxState()));
+    await shell("document.getElementById('find-next').click()");
+    await sleep(600);
+    finder = await boxState();
+    check('…as the arrow beside it does, leaving the typing where it was', finder.count === '2 of 3' && finder.focused === 'find-text', JSON.stringify(finder));
+    await typeInto('zzz');
+    finder = await boxState();
+    check('a word that is not there is said to be missing', finder.count === 'No matches' && finder.none === true, JSON.stringify(finder));
+    await typeInto('gamma');
+    check('typing again looks for the new word', (await boxState()).count === '1 of 1', JSON.stringify(await boxState()));
+    await pressIn('Escape');
+    finder = await boxState();
+    check('Esc closes the box and clears its words', finder.shown === false && finder.inert === true && finder.count === '' && finder.text === '', JSON.stringify(finder));
+    const afterFinding = await pagePixels();
+    check('…unmarks what was found, and gives the page the focus back', differing(barePage, afterFinding) === 0 && (await searchWc.executeJavaScript('document.hasFocus()')), `${differing(barePage, afterFinding)} pixels differ`);
+    searchWc.focus();
+    await key(searchWc, 'F', ['control']);
+    await sleep(400);
+    finder = await boxState();
+    check('opened again, the box is empty', finder.shown && finder.text === '' && finder.count === '', JSON.stringify(finder));
+    await pressIn('Escape');
+    const barWc = target.win.webContents;
+    barWc.focus();
+    await key(barWc, 'F', ['control']);
+    await sleep(500);
+    finder = await boxState();
+    check('Ctrl+F in Minimail’s own bar searches the account in front', finder.shown && finder.focused === 'find-text', JSON.stringify(finder));
+    await typeInto('delta');
+    check('…and finds there', (await boxState()).count === '1 of 1', JSON.stringify(await boxState()));
+    target.switchTo(protonId);
+    await sleep(400);
+    finder = await boxState();
+    check('switching accounts closes it', finder.shown === false && finder.inert === true, JSON.stringify(finder));
+
+    // --- a name and a colour for an account, to tell it from another on the same service -----------------
+    // Gone over on the account with the feed: a banner raised for it should be titled with the name.
+    const nmAcct = target.settings.accounts.find((one) => one.id === feedId);
+    const nmAddress = nmAcct.label;
+    const nmDescribe = (accountId, change) => shell(`window.minimail.describeAccount(${JSON.stringify(accountId)}, ${JSON.stringify(change)})`);
+    const nmSidebar = (accountId) => shell(`(() => {
+      const b = document.getElementById('accounts').children[${target.settings.accounts.findIndex((one) => one.id === accountId)}];
+      return { title: b.title, text: b.textContent, ring: b.classList.contains('ring'), prop: b.style.getPropertyValue('--ring'), colour: getComputedStyle(b, '::after').borderTopColor };
+    })()`);
+    const nmTitleBar = () => shell("(() => { const t = document.getElementById('account'); return { text: t.textContent, title: t.title, hidden: t.hidden }; })()");
+    const nmSaved = await nmDescribe(feedId, { name: '  Main   account\n' });
+    check('a name is kept as one line, runs of spaces made one; the address is left as it was', JSON.stringify(nmSaved) === JSON.stringify({ name: 'Main account', color: null }) && nmAcct.name === 'Main account' && nmAcct.label === nmAddress, JSON.stringify({ nmSaved, name: nmAcct.name, label: nmAcct.label }));
+    const nmOnDisk = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'settings.json'), 'utf8')).accounts.find((one) => one.id === feedId);
+    check('…and written to settings with the account', nmOnDisk.name === 'Main account' && nmOnDisk.label === nmAddress && !('color' in nmOnDisk), JSON.stringify({ name: nmOnDisk.name, label: nmOnDisk.label, color: nmOnDisk.color }));
+    let nmSide = await nmSidebar(feedId);
+    check('the sidebar calls it by that name first, then by the address it is reached by', nmSide.title.startsWith(`Main account — ${nmAddress} (`) && nmSide.ring === false, JSON.stringify(nmSide));
+    const nmPhoto = !!(await account(feedId)).avatar;
+    check('…and, where it has no photo, by the first letter of the name', nmPhoto || nmSide.text.startsWith('M'), JSON.stringify({ photo: nmPhoto, text: nmSide.text }));
+    target.switchTo(feedId);
+    await sleep(300);
+    let nmTitle = await nmTitleBar();
+    check('the title bar shows the name, and says the address under the mouse', nmTitle.text === 'Main account' && nmTitle.title === `Main account — ${nmAddress}` && nmTitle.hidden === false, JSON.stringify(nmTitle));
+    const nmBadColor = await nmDescribe(feedId, { color: 'red' });
+    check('a colour not written "#rrggbb" is not kept', JSON.stringify(nmBadColor) === JSON.stringify({ name: 'Main account', color: null }) && !('color' in nmAcct), JSON.stringify(nmBadColor));
+    const nmColored = await nmDescribe(feedId, { color: '#34A853' });
+    nmSide = await nmSidebar(feedId);
+    check('one that is, is kept in lower case and worn as a ring inside the avatar', JSON.stringify(nmColored) === JSON.stringify({ name: 'Main account', color: '#34a853' }) && nmSide.ring === true && nmSide.prop === '#34a853' && nmSide.colour === 'rgb(52, 168, 83)', JSON.stringify({ nmColored, nmSide }));
+
+    // As Settings shows it, and as it is typed in there.
+    target.openSettings();
+    for (let i = 0; i < 60 && !target.settingsWin; i++) await sleep(100);
+    const nmPage = target.settingsWin.webContents;
+    const nmIndex = target.settings.accounts.findIndex((one) => one.id === feedId);
+    for (let i = 0; i < 80 && !(await nmPage.executeJavaScript('document.querySelectorAll(".name-row").length').catch(() => 0)); i++) await sleep(100);
+    await sleep(400);
+    const nmRows = await nmPage.executeJavaScript(`[...document.querySelectorAll('.name-row')].map((row) => ({ value: row.querySelector('.name-input').value, address: row.querySelector('.address').textContent, swatches: row.querySelectorAll('.swatch').length, pressed: [...row.querySelectorAll('.swatch')].filter((b) => b.getAttribute('aria-pressed') === 'true').map((b) => b.title) }))`);
+    const nmTableRow = await nmPage.executeJavaScript(`(() => { const row = document.querySelectorAll('.acc-row')[${nmIndex}]; return { name: row.querySelector('.name').textContent, service: row.querySelector('.service').textContent, ring: row.querySelector('.avatar').classList.contains('ring') }; })()`);
+    const nmSent = await account(feedId);
+    check('Settings has an Accounts group: one row per account, a box for its name over a line saying which account it is, and nine colours', nmRows.length === target.settings.accounts.length && nmRows.every((row) => row.swatches === 9 && row.address !== ''), JSON.stringify(nmRows).slice(0, 420));
+    check('…showing the account as the app has it: its name, the colour chosen, and the address said under the name', JSON.stringify(nmRows[nmIndex]) === JSON.stringify({ value: 'Main account', address: `${nmAddress} · ${nmSent.providerName}`, swatches: 9, pressed: ['Green'] }) && JSON.stringify(nmTableRow) === JSON.stringify({ name: 'Main account', service: `${nmAddress} · ${nmSent.providerName}`, ring: true }), JSON.stringify({ row: nmRows[nmIndex], nmTableRow }));
+    nmPage.focus();
+    await nmPage.executeJavaScript(`document.querySelectorAll('.name-row')[${nmIndex}].querySelector('.name-input').focus()`);
+    await sleep(200);
+    nmPage.sendInputEvent({ type: 'char', keyCode: '2' });
+    await sleep(400);
+    const nmTyped = await nmPage.executeJavaScript(`document.querySelectorAll('.name-row')[${nmIndex}].querySelector('.name-input').value`);
+    check('a name typed in Settings is not taken until the box is left', nmTyped === 'Main account2' && nmAcct.name === 'Main account', JSON.stringify({ nmTyped, kept: nmAcct.name }));
+    await key(nmPage, 'Return');
+    const nmKept = await until(() => nmAcct.name === 'Main account2');
+    const nmBox = await nmPage.executeJavaScript(`document.querySelectorAll('.name-row')[${nmIndex}].querySelector('.name-input').value`);
+    check('…and kept, as it was typed, when Enter leaves the box', nmKept && nmBox === 'Main account2', JSON.stringify({ kept: nmAcct.name, nmBox }));
+    nmSide = await nmSidebar(feedId);
+    check('…with the sidebar told at once', nmSide.title.startsWith('Main account2 — '), JSON.stringify(nmSide));
+    const nmOption = await nmPage.executeJavaScript(`(() => { const o = [...document.querySelectorAll('#compose-from option')].find((one) => one.value === ${JSON.stringify(feedId)}); return o ? o.textContent : null; })()`);
+    check('the list of accounts to compose from calls it by its name too', nmOption === 'Main account2', String(nmOption));
+
+    // A banner raised while it is another account that is in front.
+    target.switchTo(id);
+    const nmRaised = bannersFor(feedId).length;
+    lab.feed = { count: 20, entries: [{ id: '15', sender: 'Fi', subject: 'Fifteenth', email: 'fi@example.test', link: message }, ...lab.feed.entries] };
+    await until(() => bannersFor(feedId).length > nmRaised);
+    const nmBanner = bannersFor(feedId).at(-1) || {};
+    check('a banner is titled with the name', nmBanner.title === 'Main account2' && nmBanner.text === 'Fi: Fifteenth', JSON.stringify({ title: nmBanner.title, text: nmBanner.text }));
+
+    // And both come off again.
+    await nmPage.executeJavaScript(`document.querySelectorAll('.name-row')[${nmIndex}].querySelector('.swatch.none').click()`);
+    const nmNoColor = await until(() => !('color' in nmAcct));
+    nmSide = await nmSidebar(feedId);
+    check('the colour comes off with the first swatch, the one with the line through it', nmNoColor && nmSide.ring === false, JSON.stringify(nmSide));
+    const nmUnnamed = await nmDescribe(feedId, { name: '' });
+    nmSide = await nmSidebar(feedId);
+    target.switchTo(feedId);
+    await sleep(300);
+    nmTitle = await nmTitleBar();
+    check('…and the name with an empty box: the address is what is shown again', JSON.stringify(nmUnnamed) === JSON.stringify({ name: null, color: null }) && nmSide.title.startsWith(`${nmAddress} (`) && nmTitle.text === nmAddress && nmTitle.title === nmAddress, JSON.stringify({ nmUnnamed, nmSide, nmTitle }));
+    target.settingsWin.close();
+    await sleep(600);
+
+    // --- which release is the newest: asked of a stand-in for GitHub, and only the release page is ever opened ---------------
+    // The lab's own service answers, to a request made exactly as the app makes it. Nothing leaves this machine.
+    const { requestOptions } = require('./updatecheck');
+    process.env.MINIMAIL_RELEASE_MS = '1500'; // an answer that does not come is given up on quickly
+    const rlAsked = () => lab.hits.filter((h) => h.path === '/release-latest').length;
+    const rlRelease = (tag, over = {}) => ({ tag_name: tag, name: `Minimail ${tag}`, draft: false, prerelease: false, html_url: `https://github.com/austingregoryus/MINIMAIL/releases/tag/${tag}`, ...over });
+    const rlPageOf999 = 'https://github.com/austingregoryus/MINIMAIL/releases/tag/v9.9.9';
+    let rl = target.releaseSummary();
+    check('a test run never asks on its own', rlAsked() === 0 && rl.state === 'unchecked' && target.releaseTimers() === 0, JSON.stringify(rl));
+    target.setReleaseFetch((url, options) => net.fetch(lab.url('release-latest'), options));
+    lab.release = rlRelease('v9.9.9');
+    const rlAskedAt = Date.now();
+    rl = await target.askForRelease({ forced: true });
+    check('asked by hand, the answer is read: which release is the newest, and that it is newer than this one', rl.state === 'available' && rl.available === '9.9.9' && rl.page === rlPageOf999 && rlAsked() === 1, JSON.stringify(rl));
+    const rlHeaders = lab.releaseHeaders || {};
+    check('…having been asked as the app itself, with no account of any kind', /^Minimail\/\d+\.\d+\.\d+/.test(rlHeaders['user-agent']) && rlHeaders.accept === 'application/vnd.github+json' && !rlHeaders.cookie && !rlHeaders.authorization, JSON.stringify(rlHeaders));
+    const rlOnDisk = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'settings.json'), 'utf8')).update;
+    check('…and written down, with the time', rlOnDisk.checkedAt >= rlAskedAt - 1000 && rlOnDisk.available === '9.9.9', JSON.stringify(rlOnDisk));
+    await target.askForRelease();
+    check('the same answer is not asked for again until the day has come round', rlAsked() === 1, String(rlAsked()));
+
+    // As Settings says it.
+    target.openSettings();
+    for (let i = 0; i < 60 && !target.settingsWin; i++) await sleep(100);
+    const rlPage = target.settingsWin.webContents;
+    for (let i = 0; i < 80 && !(await rlPage.executeJavaScript("document.getElementById('update-label').textContent").catch(() => '')).startsWith('Minimail 9.9.9'); i++) await sleep(100);
+    const rlShown = await rlPage.executeJavaScript("({ label: document.getElementById('update-label').textContent, hint: document.getElementById('update-hint').textContent, button: document.getElementById('update-action').textContent, hidden: document.getElementById('update-action').hidden })");
+    check('Settings says which release is available, and offers nothing but its page', rlShown.label === 'Minimail 9.9.9 is available' && /^Checked just now\. Nothing is downloaded or installed/.test(rlShown.hint) && rlShown.button === 'Open the release page' && rlShown.hidden === false, JSON.stringify(rlShown));
+    const rlOpenedBefore = opened.length;
+    await rlPage.executeJavaScript("document.getElementById('update-action').click()");
+    await sleep(400);
+    check('…which opens in the browser, and nowhere else', opened.length === rlOpenedBefore + 1 && opened.at(-1) === rlPageOf999, opened.slice(-2).join(' | '));
+
+    // What is not a newer release.
+    lab.release = rlRelease('v0.0.1');
+    rl = await target.askForRelease({ forced: true });
+    check('a release that is not newer than this one is not held up as one', rl.state === 'current' && rl.latest === '0.0.1' && rl.available === null && rl.page === null, JSON.stringify(rl));
+    lab.release = rlRelease('v9.9.9', { prerelease: true });
+    rl = await target.askForRelease({ forced: true });
+    check('nor is a pre-release', rl.state === 'current', JSON.stringify(rl));
+    lab.release = rlRelease('v9.9.9', { html_url: 'https://evil.example/releases/tag/v9.9.9' });
+    rl = await target.askForRelease({ forced: true });
+    check('nor an answer whose page is not that release’s own on GitHub', rl.state === 'current' && rl.page === null, JSON.stringify(rl));
+    lab.releaseStatus = 403;
+    lab.release = { message: 'API rate limit exceeded' };
+    rl = await target.askForRelease({ forced: true });
+    check('an answer GitHub refuses to give is no answer; the last good one still stands', rl.state === 'current' && rl.failedAt === 0 && rl.latest === '0.0.1', JSON.stringify(rl));
+
+    // What comes to nothing.
+    lab.releaseStatus = 200;
+    target.settings.update.checkedAt = Date.now() - 2 * 24 * 60 * 60 * 1000; // as if the last answer were two days old
+    lab.releaseDown = true;
+    rl = await target.askForRelease({ forced: true });
+    const rlDownAt = rl.failedAt;
+    const rlAsksSoFar = rlAsked();
+    await target.askForRelease();
+    check('a service that cannot be reached is a failed ask, not repeated within the hour', rl.state === 'failed' && rlDownAt > 0 && rlAsked() === rlAsksSoFar, JSON.stringify(rl));
+    lab.releaseDown = false;
+    lab.releaseRedirect = true;
+    lab.release = {};
+    rl = await target.askForRelease({ forced: true });
+    const rlFollowed = await net.fetch(lab.url('redirect-to-inbox'), { ...requestOptions('Minimail/test'), redirect: 'follow', signal: AbortSignal.timeout(5000) }).then((r) => `followed to ${r.status}`, () => 'refused');
+    const rlStraight = await net.fetch(lab.url('redirect-to-inbox'), { ...requestOptions('Minimail/test'), signal: AbortSignal.timeout(5000) }).then((r) => `followed to ${r.status}`, (err) => `refused (${err.name})`);
+    check('an answer that is only a way in to another page is not taken, because the request follows no redirect', rl.state === 'failed' && rlFollowed === 'followed to 200' && rlStraight.startsWith('refused'), `${JSON.stringify(rl)} | as made to follow: ${rlFollowed} | as the app makes it: ${rlStraight}`);
+    lab.releaseRedirect = false;
+    lab.releaseHang = true;
+    const rlHangStart = Date.now();
+    rl = await target.askForRelease({ forced: true });
+    const rlHangMs = Date.now() - rlHangStart;
+    check('an answer that does not come is given up on', rl.state === 'failed' && rlHangMs < 5000, `${rlHangMs} ms, ${JSON.stringify(rl)}`);
+
+    // The switch.
+    lab.releaseHang = false;
+    lab.release = rlRelease('v9.9.9');
+    // The switch, as it is used: clicked in Settings.
+    await rlPage.executeJavaScript("document.getElementById('p-checkUpdates').click()");
+    await sleep(400);
+    const rlOffBefore = rlAsked();
+    rl = await target.askForRelease({ forced: true });
+    const rlOffShown = await rlPage.executeJavaScript("({ label: document.getElementById('update-label').textContent, hidden: document.getElementById('update-action').hidden, off: !document.getElementById('p-checkUpdates').classList.contains('on') })");
+    check('with the switch off, Minimail does not ask, not even by hand, and Settings says so', rl.on === false && rlAsked() === rlOffBefore && rlOffShown.label === 'Checking is off' && rlOffShown.hidden === true && rlOffShown.off === true, JSON.stringify({ rl, rlOffShown }));
+    await rlPage.executeJavaScript("document.getElementById('p-checkUpdates').click()");
+    await sleep(400);
+    rl = await target.askForRelease({ forced: true });
+    check('and on again, it asks', rl.state === 'available' && rl.available === '9.9.9' && rlAsked() === rlOffBefore + 1, JSON.stringify(rl));
+    // Each line of the activity begins with the time it happened.
+    const rlLines = target.activity.filter((line) => /^\d\d:\d\d:\d\d update /.test(line));
+    check('…and the activity says what was asked and what came back', ['ask', 'newer', 'newest', 'failed', 'open'].every((verb) => rlLines.some((line) => line.includes(` update ${verb} `))), rlLines.slice(-3).join(' | '));
+    target.settingsWin.close();
+    await sleep(600);
+
+    // --- the icon next to the clock, and a window that can close without an end to Minimail -----------
+    // A stand-in stands in for the icon: nothing of a test run may reach the notification area.
+    const trayLog = { images: [], tooltips: [], menus: [], raw: [], handlers: {} };
+    const standInTray = {
+      on: (name, fn) => {
+        trayLog.handlers[name] = fn;
+      },
+      setImage: (image) => trayLog.images.push(image.getSize()),
+      setToolTip: (text) => trayLog.tooltips.push(text),
+      popUpContextMenu: (menu) => {
+        trayLog.raw.push(menu);
+        trayLog.menus.push(menu.items.map((item) => (item.submenu ? { label: item.label, submenu: (Array.isArray(item.submenu) ? item.submenu : item.submenu.items || []).map((one) => one.label) } : item.label)));
+      },
+      isDestroyed: () => false,
+    };
+    target.setTray(() => standInTray);
+    target.createTray();
+    const lastIcon = trayLog.images[trayLog.images.length - 1];
+    check('Minimail has an icon next to the clock, saying how much is unread', trayLog.images.length === 1 && !!lastIcon && lastIcon.width === lastIcon.height && lastIcon.width >= 16 && /^Minimail( — ~?[\d,]+ unread)?$/.test(trayLog.tooltips[trayLog.tooltips.length - 1] || ''), JSON.stringify({ images: trayLog.images, tooltip: trayLog.tooltips[trayLog.tooltips.length - 1] }));
+    await nmDescribe(feedId, { name: 'The feeder' }); // an account with a name is listed by it
+    trayLog.handlers['right-click']();
+    const menu = trayLog.menus[trayLog.menus.length - 1];
+    const menuLabels = menu.map((item) => (typeof item === 'string' ? item : item.label));
+    const quiet = menu.find((item) => item && item.label === 'Notifications');
+    check('…with a right-click menu: every account (by its name where it has one), how long to stay quiet, Settings, and Quit', JSON.stringify(menu.slice(0, target.settings.accounts.length)) === JSON.stringify(target.settings.accounts.map((a) => (a.id === feedId ? 'The feeder' : a.label))) && menuLabels.includes('Settings') && menuLabels[menuLabels.length - 1] === 'Quit Minimail' && JSON.stringify(quiet && quiet.submenu) === JSON.stringify(['Mute for 15 minutes', 'Mute for 1 hour', 'Mute for 4 hours', 'Mute until I turn it back on']), JSON.stringify(menu));
+    await nmDescribe(feedId, { name: '' });
+    // A newer release, heard of just above, has a line of its own, which opens its page.
+    const releaseItem = trayLog.raw[trayLog.raw.length - 1].items.find((item) => item.label === 'Minimail 9.9.9 is available');
+    const rlMenuOpened = opened.length;
+    if (releaseItem) await releaseItem.click();
+    await sleep(300);
+    check('the icon’s menu has a line for a release that is available, which opens its page', !!releaseItem && opened.length === rlMenuOpened + 1 && opened.at(-1) === 'https://github.com/austingregoryus/MINIMAIL/releases/tag/v9.9.9', `${releaseItem && releaseItem.label} | ${opened.slice(-1).join('')}`);
+    target.switchTo(id);
+    trayLog.raw[trayLog.raw.length - 1].items[target.settings.accounts.findIndex((a) => a.id === feedId)].click();
+    await sleep(300);
+    check('choosing an account on the menu brings the window in front, on that account', target.settings.activeId === feedId && target.win.isVisible(), JSON.stringify({ active: target.settings.activeId, visible: target.win.isVisible() }));
+    const iconsBefore = trayLog.images.length;
+    lab.feed = { count: 25, entries: lab.feed.entries };
+    await until(() => trayLog.images.length > iconsBefore);
+    await sleep(300);
+    const totalNow = (await state()).accounts.reduce((sum, a) => sum + a.count, 0);
+    const lastTip = trayLog.tooltips[trayLog.tooltips.length - 1];
+    check('…and the count on it follows the mail', lastTip.replace('~', '') === `Minimail — ${totalNow.toLocaleString('en-US')} unread`, `${lastTip} | ${totalNow} unread in all`);
+    const prefsNow = (key, value) => shell(`window.minimail.setPref(${JSON.stringify(key)}, ${value})`);
+    check('both switches for it are off to begin with', (await state()).prefs.closeToTray === false && (await state()).prefs.startHidden === false);
+    await prefsNow('closeToTray', true);
+    await sleep(300);
+    target.win.close();
+    await sleep(800);
+    const pollsSoFar = lab.hits.filter((h) => h.path === '/feed').length;
+    const polledAgain = await until(() => lab.hits.filter((h) => h.path === '/feed').length > pollsSoFar, 6000);
+    check('with "keep running" on, closing the window only hides it, and mail keeps being checked', !target.win.isVisible() && BrowserWindow.getAllWindows().length === 1 && polledAgain, JSON.stringify({ visible: target.win.isVisible(), windows: windowList().join(' | '), polls: lab.hits.filter((h) => h.path === '/feed').length - pollsSoFar }));
+    trayLog.handlers.click();
+    await sleep(300);
+    check('…and the icon brings the window back', target.win.isVisible() && !target.win.isMinimized());
+    target.win.webContents.focus();
+    await key(target.win.webContents, 'W', ['control']);
+    await sleep(800);
+    check('Ctrl+W closes the window as the X does', !target.win.isVisible() && BrowserWindow.getAllWindows().length === 1, windowList().join(' | '));
+    trayLog.handlers['double-click']();
+    await sleep(300);
+    check('…and a double-click on the icon brings it back', target.win.isVisible());
     check('no hidden windows are left behind', BrowserWindow.getAllWindows().every((w) => w.isVisible()), windowList().join(' | '));
-    check('nothing was sent to a browser but the four outside links', opened.length === 4, opened.join(', '));
+    check('nothing was sent to a browser but the four outside links, the one other page of the bridge site, and the release page, twice', opened.length === 7 && opened[4] === `${lab.bridgeSite}/elsewhere` && opened.slice(5).every((url) => url === 'https://github.com/austingregoryus/MINIMAIL/releases/tag/v9.9.9'), opened.join(', '));
 
     // --- registered with Windows as a mail app (under a scratch key, removed again) -----------
     if (process.platform === 'win32') {
@@ -976,10 +1764,17 @@ async function experiment(target) {
     }
 
     check('nothing was requested from outside this machine', offMachine.length === 0, offMachine.slice(0, 4).join(' | '));
+
+    // Left on for the way out: with "keep running" on, closing the window is not quitting. Quit is on the icon's menu.
+    await prefsNow('closeToTray', true);
+    target.win.close();
+    await sleep(600);
+    const menuItems = trayLog.raw[trayLog.raw.length - 1].items;
+    quitWith = () => menuItems[menuItems.length - 1].click();
   });
 
   fs.rmSync(dir, { recursive: true, force: true });
-  await quitLikeAUser(target, suite).catch((err) => {
+  await quitLikeAUser(target, suite, quitWith).catch((err) => {
     check('the run itself completed without throwing', false, String((err && err.stack) || err).slice(0, 400));
     suite.finish();
   });
@@ -1008,6 +1803,12 @@ async function shot(target) {
   // what the installed app would say (SHOT_MAIL_STATUS=default|registered|none).
   if (ofSettings && process.env.SHOT_MAIL_STATUS) {
     target.settingsWin.webContents.send('mail:status', { supported: true, registered: process.env.SHOT_MAIL_STATUS !== 'none', default: process.env.SHOT_MAIL_STATUS === 'default' });
+  }
+  if (process.env.SHOT_FIND) {
+    // The find box as it looks with a search under way. Nothing is searched here: the words and the count are put in.
+    target.win.webContents.send('find:show');
+    target.win.webContents.send('find:result', { ordinal: 2, matches: 7 });
+    await target.win.webContents.executeJavaScript("document.getElementById('find-text').value = 'invoice'; 1").catch(() => {});
   }
   await sleep(2500); // let any resize settle so the capture is not a torn frame
   const w = ofPicker ? target.pickerWin : ofSettings ? target.settingsWin : target.win;

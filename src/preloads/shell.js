@@ -21,6 +21,8 @@ contextBridge.exposeInMainWorld('minimail', {
   onState: (fn) => ipcRenderer.on('state:changed', (_e, state) => fn(state)),
   // One account's notification switches: key is "count", "sound" or "banner".
   setAccountPref: (id, key, value) => ipcRenderer.invoke('account:set-pref', { id, key, value }),
+  // An account's name and the colour it wears in the sidebar: { name }, { color: "#rrggbb" }, or both; empty clears.
+  describeAccount: (id, change) => ipcRenderer.invoke('account:describe', { id, change }),
   // The global mute. `until` is a moment in ms; 0 turns notifications back on.
   setMute: (until) => ipcRenderer.invoke('mute:set', until),
   muteMenu: (x, y) => ipcRenderer.send('shell:mute-menu', { x, y }),
@@ -39,6 +41,16 @@ contextBridge.exposeInMainWorld('minimail', {
   mailStatus: () => ipcRenderer.invoke('mail:status'),
   makeDefaultMail: () => ipcRenderer.invoke('mail:make-default'),
   onMailStatus: (fn) => ipcRenderer.on('mail:status', (_e, status) => fn(status)),
+  // Find in page: the box is the shell's own, the looking is the page's.
+  findInput: (text) => ipcRenderer.invoke('find:input', String(text || '')),
+  findStep: (direction) => ipcRenderer.invoke('find:step', String(direction)),
+  findClose: () => ipcRenderer.invoke('find:close'),
+  onFindShow: (fn) => ipcRenderer.on('find:show', () => fn()),
+  onFindHide: (fn) => ipcRenderer.on('find:hidden', () => fn()),
+  onFindResult: (fn) => ipcRenderer.on('find:result', (_e, result) => fn(result)),
+  // The newest release: asked for by hand, and the page of a newer one opened in the browser.
+  checkForRelease: () => ipcRenderer.invoke('update:check'),
+  openReleasePage: () => ipcRenderer.invoke('update:open-page'),
   // The last few hundred link and download steps, put on the clipboard for a bug report.
   copyActivity: () => ipcRenderer.invoke('diag:copy-activity'),
 });

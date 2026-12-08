@@ -80,7 +80,33 @@ function badgeImage(n) {
   return img;
 }
 
-module.exports = { badgeImage, dotImage };
+// The icon next to the clock: the app's own, with the same count on it as the
+// taskbar badge has, in its lower-right corner. Drawn at the size asked for,
+// which is 16 pixels times the screen's scale.
+function trayImage(icon, n, size) {
+  const base = icon.resize({ width: size, height: size }).toBitmap();
+  const out = Buffer.from(base);
+  const disc = badgeImage(n);
+  if (disc) {
+    const b = Math.max(10, Math.round(size * 0.62));
+    const mark = disc.resize({ width: b, height: b }).toBitmap();
+    for (let y = 0; y < b; y++) {
+      for (let x = 0; x < b; x++) {
+        const from = (y * b + x) * 4;
+        const a = mark[from + 3] / 255;
+        if (!a) continue;
+        const to = ((size - b + y) * size + (size - b + x)) * 4;
+        const under = out[to + 3] / 255;
+        const whole = a + under * (1 - a);
+        for (let c = 0; c < 3; c++) out[to + c] = Math.round((mark[from + c] * a + out[to + c] * under * (1 - a)) / whole);
+        out[to + 3] = Math.round(whole * 255);
+      }
+    }
+  }
+  return nativeImage.createFromBitmap(out, { width: size, height: size });
+}
+
+module.exports = { badgeImage, dotImage, trayImage };
 
 // A plain coloured disc for the "add an account" menu, one per mail service.
 const DOT = 16;

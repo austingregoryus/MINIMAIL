@@ -4,12 +4,14 @@
       "id": "demo-gmail-1",
       "provider": "gmail",
       "label": "alex@example.com",
+      "name": "Work", "color": "#f9ab00",
       "notify": { "count": true, "sound": true, "banner": true }
     },
     {
       "id": "demo-gmail-2",
       "provider": "gmail",
       "label": "sam@example.org",
+      "name": "Personal", "color": "#34a853",
       "notify": { "count": true, "sound": false, "banner": true }
     },
     {
