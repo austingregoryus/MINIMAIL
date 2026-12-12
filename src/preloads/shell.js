@@ -23,6 +23,8 @@ contextBridge.exposeInMainWorld('minimail', {
   setAccountPref: (id, key, value) => ipcRenderer.invoke('account:set-pref', { id, key, value }),
   // An account's name and the colour it wears in the sidebar: { name }, { color: "#rrggbb" }, or both; empty clears.
   describeAccount: (id, change) => ipcRenderer.invoke('account:describe', { id, change }),
+  // Move an account up or down in the sidebar order ("up" | "down").
+  reorderAccount: (id, direction) => ipcRenderer.invoke('accounts:reorder', { id, direction }),
   // The global mute. `until` is a moment in ms; 0 turns notifications back on.
   setMute: (until) => ipcRenderer.invoke('mute:set', until),
   muteMenu: (x, y) => ipcRenderer.send('shell:mute-menu', { x, y }),

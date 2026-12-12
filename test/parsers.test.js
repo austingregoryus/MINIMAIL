@@ -455,3 +455,34 @@ test('cleanColor: "#rrggbb" in lower case, or null', () => {
   assert.equal(p.cleanColor('#12b5cb'), '#12b5cb');
   for (const value of ['f9ab00', '#abc', '#f9ab001', '#f9ab0g', ' #f9ab00', '#f9ab00 ', '', null, undefined, 255, {}]) assert.equal(p.cleanColor(value), null);
 });
+
+test('mailToRecipients: formats pathname and ?to= recipients cleanly', () => {
+  assert.equal(p.mailToRecipients('mailto:a@b.com'), 'a@b.com');
+  assert.equal(p.mailToRecipients('mailto:a@b.com, c@d.com'), 'a@b.com, c@d.com');
+  assert.equal(p.mailToRecipients('mailto:?to=alice@example.com'), 'alice@example.com');
+  assert.equal(p.mailToRecipients('mailto:one@example.org?To=two@example.org&subject=Hi'), 'one@example.org, two@example.org');
+  assert.equal(p.mailToRecipients('mailto:?subject=Empty'), '');
+  assert.equal(p.mailToRecipients('https://example.com/'), '');
+  assert.equal(p.mailToRecipients(null), '');
+});
+
+test('reorderAccounts: moves one step up or down without mutating the input', () => {
+  const list = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  const movedUp = p.reorderAccounts(list, 'b', 'up');
+  assert.deepEqual(movedUp.map((x) => x.id), ['b', 'a', 'c']);
+  assert.deepEqual(list.map((x) => x.id), ['a', 'b', 'c']); // original untouched
+  assert.deepEqual(p.reorderAccounts(list, 'b', 'down').map((x) => x.id), ['a', 'c', 'b']);
+  // Boundaries and invalid inputs return null.
+  assert.equal(p.reorderAccounts(list, 'a', 'up'), null);
+  assert.equal(p.reorderAccounts(list, 'c', 'down'), null);
+  assert.equal(p.reorderAccounts(list, 'missing', 'up'), null);
+  assert.equal(p.reorderAccounts(list, 'b', 'sideways'), null);
+  assert.equal(p.reorderAccounts(null, 'b', 'up'), null);
+});
+
+test('cleanSleepMinutes: accepts offered choices and defaults to 10', () => {
+  for (const choice of p.SLEEP_MINUTES_CHOICES) assert.equal(p.cleanSleepMinutes(choice), choice);
+  assert.equal(p.cleanSleepMinutes('5'), 5);
+  assert.equal(p.cleanSleepMinutes('30'), 30);
+  for (const bad of [0, -5, 15, 999, '', null, undefined, 'ten', NaN]) assert.equal(p.cleanSleepMinutes(bad), p.DEFAULT_SLEEP_MINUTES);
+});

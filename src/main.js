@@ -8,7 +8,7 @@
 // which hosts stay in the app, how to read the unread count from the page
 // title, and — for Gmail only — a feed that works with the page closed.
 
-const { app, BrowserWindow, WebContentsView, session, shell, ipcMain, Menu, net, Notification, nativeImage, clipboard, dialog, screen, Tray } = require('electron');
+const { app, BrowserWindow, WebContentsView, session, shell, ipcMain, Menu, net, Notification, nativeImage, clipboard, dialog, screen, Tray, powerMonitor } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -16,7 +16,7 @@ const os = require('node:os');
 const { execFile } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const { badgeImage, dotImage, trayImage } = require('./badge');
-const { parseEmail, parseFeed, mergeFeed, unwrapGoogleRedirect, sanitizeFilename, formatCount, createRiseTracker, riseStep, settleCheckIn, CHECKIN_ZERO_HOLD_MS, MUTE_UNTIL_TURNED_OFF, isMuted, notificationPlan, withNotifyDefaults, senderPictureUrl, cleanAddress, placeWindow, zoomStep, samePage, loginItemArgs, cleanName, cleanColor } = require('./parsers');
+const { parseEmail, parseFeed, mergeFeed, unwrapGoogleRedirect, sanitizeFilename, formatCount, createRiseTracker, riseStep, settleCheckIn, CHECKIN_ZERO_HOLD_MS, MUTE_UNTIL_TURNED_OFF, isMuted, notificationPlan, withNotifyDefaults, senderPictureUrl, cleanAddress, placeWindow, zoomStep, samePage, loginItemArgs, cleanName, cleanColor, mailToRecipients, reorderAccounts, SLEEP_MINUTES_CHOICES, DEFAULT_SLEEP_MINUTES, cleanSleepMinutes } = require('./parsers');
 const { PROVIDERS, PROVIDER_ORDER, classifyUrl, isSignInUrl, signedOut, messageUrl, webUrl, accountColor } = require('./providers');
 const { mailClientEntries, CLIENT_KEY } = require('./mailclient');
 const { RELEASES_URL, isNewer, readRelease, requestOptions, keptState, shouldCheck, afterAsk, describeUpdate } = require('./updatecheck');
@@ -97,7 +97,7 @@ const COLLAPSED_W = 16; // thin strip that stays clickable when the sidebar is h
 const TITLEBAR_H = 40;
 const PREFETCH_DELAY_MS = 3000;
 // An account nobody has looked at for this long is unloaded (auto-sleep).
-const sleepDelay = () => Number(process.env.MINIMAIL_SLEEP_MS) || 10 * 60 * 1000;
+const sleepDelay = () => Number(process.env.MINIMAIL_SLEEP_MS) || cleanSleepMinutes(settings.sleepMinutes) * 60 * 1000;
 // A service that can only be checked while its page is open, and is set to
 // unload anyway ("dozing"), reloads out of sight this often to look for mail.
 const dozeDelay = () => Number(process.env.MINIMAIL_DOZE_MS) || 5 * 60 * 1000;
@@ -229,6 +229,7 @@ let settings = {
   prefetchAccounts: true,
   showBadge: true,
   sleepAccounts: true,
+  sleepMinutes: DEFAULT_SLEEP_MINUTES,
   sleepWhenAway: false, // also unload the account being shown, once the window has been out of sight for a while (Gmail only)
   dozeOthers: false, // also unload services that have no feed, and reload them out of sight now and then to check
   launchOnStartup: false,
@@ -266,9 +267,19 @@ function loadSettings() {
   delete settings.showCounts; // now each account's "count" switch
   delete settings.notificationsEnabled; // now each account's "banner" switch
   if (typeof settings.mutedUntil !== 'number' || !Number.isFinite(settings.mutedUntil)) settings.mutedUntil = 0;
+  settings.sleepMinutes = cleanSleepMinutes(settings.sleepMinutes);
+}
+
+let pendingSaveTimer = null;
+function scheduleSaveSettings() {
+  clearTimeout(pendingSaveTimer);
+  pendingSaveTimer = setTimeout(saveSettings, 800);
+  pendingSaveTimer.unref?.();
 }
 
 function saveSettings() {
+  clearTimeout(pendingSaveTimer);
+  pendingSaveTimer = null;
   try {
     fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
     // Write-then-rename so an interrupted save can never leave a half-written file.
@@ -291,6 +302,7 @@ function publicPrefs() {
     showBadge,
     prefetchAccounts,
     sleepAccounts,
+    sleepMinutes: cleanSleepMinutes(settings.sleepMinutes),
     sleepWhenAway,
     dozeOthers,
     sidebarCollapsed,
@@ -348,9 +360,16 @@ function accountsPayload() {
   });
 }
 
+const lastPushedState = new WeakMap();
 function pushAccounts() {
   const payload = { accounts: accountsPayload(), prefs: publicPrefs() };
-  for (const w of [win, settingsWin]) if (w && !w.isDestroyed()) w.webContents.send('state:changed', payload);
+  const serialized = JSON.stringify(payload);
+  for (const w of [win, settingsWin]) {
+    if (!w || w.isDestroyed()) continue;
+    if (lastPushedState.get(w.webContents) === serialized) continue;
+    lastPushedState.set(w.webContents, serialized);
+    w.webContents.send('state:changed', payload);
+  }
 }
 
 // What all the accounts have unread between them, and whether any of it is a last known count.
@@ -359,14 +378,24 @@ function unreadTotal() {
   return { total: recs.reduce((sum, r) => sum + r.count, 0), stale: recs.some((r) => r.countStale) };
 }
 
+let lastWinTitleKey = null;
+let lastWinBadgeKey = null;
 function updateBadge() {
   updateTray();
   if (!win || win.isDestroyed()) return;
   const { total, stale } = unreadTotal();
-  win.setTitle(total ? `${APP_NAME} (${stale ? '~' : ''}${formatCount(total)})` : APP_NAME);
+  const titleKey = `${total}|${stale}`;
+  if (titleKey !== lastWinTitleKey) {
+    lastWinTitleKey = titleKey;
+    win.setTitle(total ? `${APP_NAME} (${stale ? '~' : ''}${formatCount(total)})` : APP_NAME);
+  }
   const shown = settings.showBadge === false ? 0 : total;
-  if (process.platform === 'win32') win.setOverlayIcon(badgeImage(shown), `${formatCount(total)} unread${stale ? ' (includes last known counts)' : ''}`);
-  else if (process.platform === 'darwin') app.setBadgeCount(shown);
+  const badgeKey = `${shown}|${total}|${stale}`;
+  if (badgeKey !== lastWinBadgeKey) {
+    lastWinBadgeKey = badgeKey;
+    if (process.platform === 'win32') win.setOverlayIcon(badgeImage(shown), `${formatCount(total)} unread${stale ? ' (includes last known counts)' : ''}`);
+    else if (process.platform === 'darwin') app.setBadgeCount(shown);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -374,6 +403,7 @@ function updateBadge() {
 // ---------------------------------------------------------------------------
 
 const configuredSessions = new Set();
+const sessionToAccount = new WeakMap();
 const removingAccounts = new Set();
 
 function permittedOrigin(id, wc, url, isMainFrame) {
@@ -386,6 +416,7 @@ function permittedOrigin(id, wc, url, isMainFrame) {
 
 function sessionFor(id) {
   const ses = session.fromPartition('persist:' + id);
+  sessionToAccount.set(ses, id);
   if (configuredSessions.has(ses)) return ses; // configure each session exactly once
   configuredSessions.add(ses);
   // Present as plain Chrome: mail services balk at the Electron UA token.
@@ -593,7 +624,8 @@ function pollFeed(id, opts = {}) {
       if (retry) setTimeout(() => {
         if (rec.mailboxRevision === revision) pollFeed(id, { retries: opts.retries - 1 });
       }, FEED_RETRY_MS);
-      readPictures(id).catch(() => {}); // the same pace again: what the Inbox page has filled in since is then at hand for the next banner
+      // Only probe the Inbox DOM when new mail arrived — avoids waking throttled background Gmail tabs every 60s.
+      if (fresh.length) readPictures(id).catch(() => {});
       updateBadge();
       pushAccounts();
     })
@@ -729,6 +761,8 @@ function newRecord() {
     signInTimer: null,
     signedOutTold: false, // its being signed out has been said once already
     banners: [], // the last few banners raised for it, to be taken back once their mail is read (see settleBanners)
+    avatarTimers: [], // scheduled avatar probes for this view
+    pictureTimers: [], // scheduled sender-picture reads for this view
     countKnown: false, // its count has been read at least once this session
     everLoaded: false,
     awayAsleep: false, // unloaded because the window was out of sight
@@ -833,7 +867,6 @@ function applyZoom(id, wc) {
   if (typeof zoom === 'number' && zoom > 0 && zoom !== 1 && !wc.isDestroyed()) wc.setZoomFactor(zoom);
 }
 
-let zoomSaveTimer = null;
 function setZoom(id, wc, factor) {
   const acct = accountRecord(id);
   if (!acct || !Number.isFinite(factor) || factor <= 0) return;
@@ -841,9 +874,7 @@ function setZoom(id, wc, factor) {
   else acct.zoom = factor;
   if (!wc.isDestroyed()) wc.setZoomFactor(factor);
   debug('[zoom]', id, `${Math.round(factor * 100)}%`);
-  clearTimeout(zoomSaveTimer);
-  zoomSaveTimer = setTimeout(saveSettings, 800); // a wheel sends several notches at once
-  zoomSaveTimer.unref?.();
+  scheduleSaveSettings(); // a wheel sends several notches at once
 }
 
 function stepZoom(id, wc, direction) {
@@ -888,7 +919,6 @@ function attachView(id) {
     }
     if (providerOf(id).avatar) scheduleAvatarProbe(id);
     schedulePictureRead(id);
-    refreshEditableFocus(wc);
     watchSignInPage(id);
   });
   wc.on('render-process-gone', () => {
@@ -981,10 +1011,11 @@ function armSleep(id) {
 
 function sleepView(id, opts = {}) {
   const rec = views.get(id);
-  if (!rec || !rec.view || rec.checking || removingAccounts.has(id) || !settings.sleepAccounts || !win || win.isDestroyed()) return false;
+  if (!rec || !rec.view || rec.checking || removingAccounts.has(id) || (!opts.manual && !settings.sleepAccounts) || !win || win.isDestroyed()) return false;
   if (id === settings.activeId && !opts.away) return false; // being looked at: only the away timer may unload it
-  if (!providerOf(id).feed && !settings.dozeOthers) return false; // nothing else would keep watching it
+  if (!providerOf(id).feed && !(settings.dozeOthers && (!opts.manual || settings.sleepAccounts))) return false; // nothing else would keep watching it
   disarmSleep(id);
+  clearProbeTimers(rec);
   const showing = id === settings.activeId;
   if (!rec.checking) win.contentView.removeChildView(rec.view);
   rec.view.webContents.close();
@@ -1067,6 +1098,7 @@ function endCheckIn(id) {
   if (!rec || !rec.checking) return;
   clearTimeout(rec.settleTimer);
   clearTimeout(rec.checkTimer);
+  clearProbeTimers(rec);
   rec.settleTimer = rec.checkTimer = null;
   rec.checking = false;
   const wc = rec.view && rec.view.webContents;
@@ -1103,6 +1135,7 @@ function keepCheckingPage(id) {
   const rec = views.get(id);
   clearTimeout(rec.settleTimer);
   clearTimeout(rec.checkTimer);
+  clearProbeTimers(rec);
   rec.settleTimer = rec.checkTimer = null;
   rec.checking = false;
   rec.loading = !rec.checkLoadedAt;
@@ -1183,6 +1216,8 @@ async function awayCheck() {
 // and nothing else on an Inbox page carries it; where no marker is known, a
 // focused text field counts.
 const COMPOSE_MARKERS = { gmail: '[g_editable="true"]' };
+const EDITABLE_PROBE = `!!document.activeElement && (document.activeElement.isContentEditable === true || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName))`;
+const IN_USE_TIMEOUT_MS = 1500;
 async function inUse(id) {
   const ses = session.fromPartition('persist:' + id);
   if (BrowserWindow.getAllWindows().some((w) => w !== win && w !== settingsWin && !w.isDestroyed() && w.webContents.session === ses)) return true;
@@ -1190,11 +1225,22 @@ async function inUse(id) {
   const wc = rec && rec.view && rec.view.webContents;
   if (!wc || wc.isDestroyed()) return false;
   const marker = COMPOSE_MARKERS[providerOf(id).id];
-  if (!marker) return editableFocus.get(wc) === true;
+  const probe = marker ? `!!document.querySelector(${JSON.stringify(marker)})` : EDITABLE_PROBE;
+  let timer;
   try {
-    return (await wc.executeJavaScript(`!!document.querySelector(${JSON.stringify(marker)})`, false)) === true;
+    return (
+      (await Promise.race([
+        wc.executeJavaScript(probe, false),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(true), IN_USE_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ])) === true
+    );
   } catch {
     return true; // could not tell: do not risk it
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -1206,7 +1252,7 @@ function switchTo(id) {
   settings.activeId = id;
   for (const [k, rec] of views) if (rec.view) rec.view.setVisible(k === id);
   reconcile();
-  saveSettings();
+  scheduleSaveSettings();
   pushAccounts();
 }
 
@@ -1224,12 +1270,26 @@ function startAccounts() {
     wakeView(first.id);
   }
   if (settings.prefetchAccounts) {
-    setTimeout(() => {
-      if (!win || win.isDestroyed()) return;
-      for (const acct of settings.accounts) wakeView(acct.id);
-      layout();
-      reconcile();
-    }, PREFETCH_DELAY_MS);
+    const others = settings.accounts.filter((a) => !first || a.id !== first.id);
+    if (DIAGNOSTIC) {
+      setTimeout(() => {
+        if (!win || win.isDestroyed()) return;
+        for (const acct of others) wakeView(acct.id);
+        layout();
+        reconcile();
+      }, PREFETCH_DELAY_MS);
+    } else {
+      // Stagger background loads so multiple heavy webmail SPAs don't spike CPU/RAM at once.
+      others.forEach((acct, idx) => {
+        const t = setTimeout(() => {
+          if (!win || win.isDestroyed() || !accountRecord(acct.id)) return;
+          wakeView(acct.id);
+          layout();
+          reconcile();
+        }, PREFETCH_DELAY_MS + idx * 2500);
+        t.unref?.();
+      });
+    }
   }
   reconcile(); // with prefetch off, an account set to doze is checked from here
   pushAccounts();
@@ -1258,12 +1318,29 @@ const AVATAR_SNIPPET = `(() => {
 })()`;
 const AVATAR_PROBE_DELAYS = [2500, 6000, 12000, 30000, 60000];
 
+function clearTimers(list) {
+  if (!Array.isArray(list)) return;
+  for (const t of list) clearTimeout(t);
+  list.length = 0;
+}
+
+function clearProbeTimers(rec) {
+  if (!rec) return;
+  clearTimers(rec.avatarTimers);
+  clearTimers(rec.pictureTimers);
+}
+
 function scheduleAvatarProbe(id) {
   const rec = views.get(id);
   const acct = accountRecord(id);
   if (!rec || !acct || (acct.avatar && !acct.avatarRefreshPending)) return; // cached, and nobody asked for a refresh
   if (!rec.email) return debug('[avatar]', id, 'no email identified yet');
-  for (const delay of AVATAR_PROBE_DELAYS) setTimeout(() => probeAvatar(id), delay);
+  clearTimers(rec.avatarTimers);
+  for (const delay of AVATAR_PROBE_DELAYS) {
+    const t = setTimeout(() => probeAvatar(id), delay);
+    t.unref?.();
+    rec.avatarTimers.push(t);
+  }
 }
 
 // Returns whether a photo was found and cached.
@@ -1350,7 +1427,7 @@ const PICTURES_SNIPPET = `(() => {
 // After a page has loaded, look again over its first three minutes: Gmail fills the pictures in on its own time.
 const PICTURE_READ_DELAYS = [6000, 20000, 45000, 90000, 180000];
 const PICTURE_SOURCES = 500; // addresses whose picture place is remembered
-const PICTURE_IMAGES = 150; // and the pictures themselves, each a few KB, in memory only
+const PICTURE_IMAGES = 60; // and the pictures themselves, each a few KB, in memory only
 const PICTURE_NONE_MS = 2 * 60 * 1000; // how long "the page shows none for this sender" is believed
 const PICTURE_RETRY_MS = 10 * 60 * 1000; // a picture that could not be fetched is not asked for again at once
 const PICTURE_ASK_MS = 800; // a page may be closed before it answers
@@ -1410,8 +1487,14 @@ async function readPictures(id, asked = false) {
 }
 
 function schedulePictureRead(id) {
-  if (!providerOf(id).senderPicture) return;
-  for (const delay of PICTURE_READ_DELAYS) setTimeout(() => readPictures(id), delay);
+  const rec = views.get(id);
+  if (!rec || !providerOf(id).senderPicture) return;
+  clearTimers(rec.pictureTimers);
+  for (const delay of PICTURE_READ_DELAYS) {
+    const t = setTimeout(() => readPictures(id), delay);
+    t.unref?.();
+    rec.pictureTimers.push(t);
+  }
 }
 
 // The picture itself, as a data URL, or null. Asked for in a size that stays
@@ -1550,7 +1633,18 @@ function addAccount(providerId) {
   settings.accounts.push({ id, provider: provider.id, label: provider.short || provider.name, notify: { count: true, sound: true, banner: true } });
   ensureRecord(id);
   switchTo(id);
+  saveSettings(); // persist newly added account immediately
   return id;
+}
+
+function reorderAccount(id, direction) {
+  if (direction !== 'up' && direction !== 'down') return false;
+  const next = reorderAccounts(settings.accounts, id, direction);
+  if (!next) return false;
+  settings.accounts = next;
+  saveSettings();
+  pushAccounts();
+  return true;
 }
 
 // One of an account's notification switches. Returns the account's switches.
@@ -1613,7 +1707,9 @@ async function removeAccount(id) {
     disarmSleep(id);
     clearTimeout(rec.checkTimer);
     clearTimeout(rec.settleTimer);
-    rec.checkTimer = rec.settleTimer = null;
+    clearTimeout(rec.signInTimer);
+    clearProbeTimers(rec);
+    rec.checkTimer = rec.settleTimer = rec.signInTimer = null;
     for (const popup of BrowserWindow.getAllWindows()) {
       if (!popup.isDestroyed() && popup.webContents.session === ses) popup.destroy();
     }
@@ -1627,12 +1723,14 @@ async function removeAccount(id) {
     await Promise.all([ses.clearStorageData(), ses.clearCache()]);
   } catch {
     dialog.showErrorBox('Could not remove account', 'The saved session could not be cleared. Try removing the account again.');
+    reconcile();
     pushAccounts();
     return;
   } finally {
     removingAccounts.delete(id);
   }
   clearInterval(rec.pollTimer);
+  sessionToAccount.delete(ses);
   views.delete(id);
   settings.accounts = settings.accounts.filter((a) => a.id !== id);
   if (settings.composeFrom === id) settings.composeFrom = null; // a removed account cannot be the one mailto: links open in
@@ -1655,7 +1753,10 @@ function toggleSidebar() {
 function showAccountMenu(id, x, y) {
   const rec = views.get(id);
   if (!rec) return;
-  const items = [{ label: rec.view ? 'Reload' : 'Load', click: () => (rec.view ? rec.view.webContents.reload() : switchTo(id)) }];
+  const loaded = !!rec.view && !rec.checking;
+  const items = [{ label: loaded ? 'Reload' : 'Load', click: () => (loaded ? rec.view.webContents.reload() : switchTo(id)) }];
+  const canSleep = loaded && id !== settings.activeId && (!!providerOf(id).feed || (settings.sleepAccounts && settings.dozeOthers));
+  if (canSleep) items.push({ label: 'Sleep now', click: () => sleepView(id, { manual: true }) });
   if (providerOf(id).avatar) items.push({ label: 'Refresh avatar', click: () => refreshAvatar(id) });
   items.push({ type: 'separator' }, { label: 'Remove account…', click: () => removeAccount(id) });
   Menu.buildFromTemplate(items).popup({ window: win, x, y });
@@ -1687,11 +1788,10 @@ function openExternally(url, inBackground) {
 }
 
 function accountIdFor(wc) {
+  const mapped = wc && wc.session ? sessionToAccount.get(wc.session) : null;
+  if (mapped && views.has(mapped)) return mapped;
   for (const [id, rec] of views) {
     if (rec.view && rec.view.webContents === wc) return id;
-  }
-  for (const [id] of views) {
-    if (session.fromPartition('persist:' + id) === wc.session) return id; // a popup of that account
   }
   return null;
 }
@@ -1724,7 +1824,7 @@ function setComposeFrom(id) {
 }
 
 const pickerAccounts = () =>
-  accountsPayload().map(({ id, label, avatar, color, providerName, providerColor, mark }) => ({ id, label, avatar, color, providerName, providerColor, mark }));
+  accountsPayload().map(({ id, label, name, ring, avatar, color, providerName, providerColor, mark }) => ({ id, label, name, ring, avatar, color, providerName, providerColor, mark }));
 
 // A mailto: link from outside the app. Where there is a choice to make, a
 // small picker appears over the top of the window — unless an account is set
@@ -2082,21 +2182,6 @@ function showContextMenu(wc, params) {
 // Keyboard shortcuts
 // ---------------------------------------------------------------------------
 
-// Whether the focused page element is somewhere you type. Probing is async and
-// keyboard events can't wait, so the answer is cached and refreshed whenever
-// focus could have moved: after a click, after typing, and on page load.
-const editableFocus = new WeakMap();
-let focusProbeTimer = null;
-const EDITABLE_PROBE = `!!document.activeElement && (document.activeElement.isContentEditable === true || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName))`;
-
-function refreshEditableFocus(wc) {
-  if (wc.isDestroyed()) return;
-  wc.executeJavaScript(EDITABLE_PROBE, true).then(
-    (v) => editableFocus.set(wc, v === true),
-    () => {},
-  );
-}
-
 // Find in the page being looked at. The box is in the shell's own bar, the one
 // strip no account view covers; the looking itself is Chromium's, in the page.
 // Minimail passes the text along and reports where the page has got to.
@@ -2170,6 +2255,10 @@ function handleKey(event, input, wc) {
       event.preventDefault();
     }
   } else if (wc === (settingsWin && settingsWin.webContents) || wc === (pickerWin && pickerWin.webContents)) {
+    if (ctrl && !input.alt && !input.shift && key === 'w' && wc === (settingsWin && settingsWin.webContents)) {
+      settingsWin.close();
+      event.preventDefault();
+    }
     return; // Ctrl+R and the like do nothing in Settings or the picker: the account behind it is not what is being looked at
   } else if (ctrl && !input.alt && !input.shift && key === 'f') {
     // Find in the page being looked at — the mail window that has focus, else the active account.
@@ -2195,7 +2284,7 @@ function handleKey(event, input, wc) {
       owner.close();
       event.preventDefault();
     }
-  } else if (ctrl && !input.alt && !input.shift && (input.key === '=' || input.key === '+' || input.key === '-' || input.key === '0')) {
+  } else if (ctrl && !input.alt && (input.key === '+' || (!input.shift && (input.key === '=' || input.key === '-' || input.key === '0')))) {
     // Zoom the page being looked at — the mail window that has focus, else the active account.
     const page = appChrome ? views.get(settings.activeId)?.view?.webContents : wc;
     const accountId = page && accountIdFor(page);
@@ -2216,10 +2305,6 @@ function handleKey(event, input, wc) {
   } else if (input.key === 'F12' || (ctrl && input.shift && key === 'i')) {
     wc.toggleDevTools();
     event.preventDefault();
-  } else if (!ctrl && !input.alt && !input.meta && input.key.length === 1) {
-    // Plain typing can move focus on its own (Gmail's "c" opens a compose box).
-    clearTimeout(focusProbeTimer);
-    focusProbeTimer = setTimeout(() => refreshEditableFocus(wc), 250);
   }
 }
 
@@ -2243,10 +2328,15 @@ function trayIcon(total) {
   return trayImage(trayLogo, settings.showBadge === false ? 0 : total, Math.round(16 * screen.getPrimaryDisplay().scaleFactor));
 }
 
+let lastTrayIconKey = null;
+let lastTrayTipKey = null;
+
 function createTray() {
   if (tray || !trayMaker) return;
   tray = trayMaker();
   if (!tray) return;
+  lastTrayIconKey = null;
+  lastTrayTipKey = null;
   tray.on('click', () => focusApp());
   tray.on('double-click', () => focusApp());
   tray.on('right-click', () => tray.popUpContextMenu(Menu.buildFromTemplate(trayMenu())));
@@ -2256,8 +2346,18 @@ function createTray() {
 function updateTray() {
   if (!tray || tray.isDestroyed()) return;
   const { total, stale } = unreadTotal();
-  tray.setImage(trayIcon(total));
-  tray.setToolTip(total ? `${APP_NAME} — ${stale ? '~' : ''}${formatCount(total)} unread` : APP_NAME);
+  const shown = settings.showBadge === false ? 0 : total;
+  const scale = screen.getPrimaryDisplay().scaleFactor;
+  const iconKey = `${shown > 99 ? 99 : shown}|${scale}`;
+  if (iconKey !== lastTrayIconKey) {
+    lastTrayIconKey = iconKey;
+    tray.setImage(trayIcon(total));
+  }
+  const tipKey = `${total}|${stale}`;
+  if (tipKey !== lastTrayTipKey) {
+    lastTrayTipKey = tipKey;
+    tray.setToolTip(total ? `${APP_NAME} — ${stale ? '~' : ''}${formatCount(total)} unread` : APP_NAME);
+  }
 }
 
 // Made afresh each time it is opened, so that it says what is true then.
@@ -2372,15 +2472,18 @@ function createWindow() {
   win.setMenu(null);
   for (const ev of ['resize', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen']) win.on(ev, layout);
   // Where the window is, kept as it is moved and resized, and saved once it has stopped.
-  let boundsSaveTimer = null;
   const noteBounds = () => {
     if (!win || win.isDestroyed()) return;
     settings.winBounds = { ...win.getNormalBounds(), maximized: win.isMaximized() }; // the un-maximized place, so it comes back there
-    clearTimeout(boundsSaveTimer);
-    boundsSaveTimer = setTimeout(saveSettings, 800);
-    boundsSaveTimer.unref?.();
+    scheduleSaveSettings();
   };
   for (const ev of ['resize', 'move', 'maximize', 'unmaximize']) win.on(ev, noteBounds);
+  if (!DIAGNOSTIC) {
+    win.on('hide', () => windowSeen(false));
+    win.on('minimize', () => windowSeen(false));
+    win.on('show', () => windowSeen(true));
+    win.on('restore', () => windowSeen(true));
+  }
   win.on('close', (event) => {
     // With "keep running" on, the X and Ctrl+W only take the window out of sight: Minimail goes on
     // checking for mail, the icon next to the clock is the way back in, and quitting is on its menu.
@@ -2405,6 +2508,11 @@ function createWindow() {
       else {
         if (placed?.maximized) win.maximize(); // it was maximized when it was last closed
         win.show();
+      }
+      if (pendingMailTo) {
+        const mailto = pendingMailTo;
+        pendingMailTo = null;
+        setTimeout(() => mailToFromOutside(mailto), 150).unref?.();
       }
     }
   });
@@ -2454,7 +2562,8 @@ async function fitSettings() {
   // The page under the title bar scrolls when there is more of it than fits: what the window has to hold is where its content ends.
   const height = await target.webContents.executeJavaScript("(() => { const content = document.querySelector('.content') || document.body; return Math.ceil(content.getBoundingClientRect().bottom); })()").catch(() => 0);
   if (!settingsWin || settingsWin !== target || settingsWin.isDestroyed() || !height) return;
-  settingsWin.setContentSize(540, Math.min(height, screen.getPrimaryDisplay().workAreaSize.height - 40));
+  const maxHeight = screen.getDisplayMatching(target.getBounds()).workAreaSize.height - 40;
+  settingsWin.setContentSize(540, Math.min(height, maxHeight));
 }
 
 // ---------------------------------------------------------------------------
@@ -2493,6 +2602,16 @@ const ipcOn = (channel, fn) =>
 const PREF_KEYS = ['showBadge', 'prefetchAccounts', 'sleepAccounts', 'sleepWhenAway', 'dozeOthers', 'launchOnStartup', 'closeToTray', 'startHidden', 'checkUpdates'];
 
 function setPref(key, value) {
+  if (key === 'sleepMinutes' && SLEEP_MINUTES_CHOICES.includes(Number(value))) {
+    settings.sleepMinutes = Number(value);
+    for (const id of views.keys()) disarmSleep(id);
+    clearTimeout(awayTimer);
+    awayTimer = null;
+    reconcile();
+    saveSettings();
+    pushAccounts();
+    return publicPrefs();
+  }
   if (PREF_KEYS.includes(key) && typeof value === 'boolean') {
     settings[key] = value;
     if ((key === 'launchOnStartup' || key === 'closeToTray' || key === 'startHidden') && app.isPackaged) syncLoginItem();
@@ -2554,12 +2673,13 @@ ipcHandle('prefs:set', (p) => setPref(String(p.key), p.value));
 ipcHandle('mute:set', (until) => setMute(until));
 ipcHandle('account:set-pref', (p) => setAccountPref(String(p.id), String(p.key), p.value));
 ipcHandle('account:describe', (p) => describeAccount(String(p && p.id), p && p.change));
+ipcHandle('accounts:reorder', (p) => reorderAccount(String(p && p.id), String(p && p.direction)));
 // The newest release: asked for by hand, and its page opened.
 ipcHandle('update:check', () => askForRelease({ forced: true }));
 ipcHandle('update:open-page', () => openReleasePage());
 ipcHandle('app:version', () => app.getVersion());
 // The "Send email from" picker: what it is asking about, and its answer.
-ipcHandle('picker:open', () => (pickerWin && !pickerWin.isDestroyed() && pickerMailTo ? { to: pickerMailTo, accounts: pickerAccounts() } : null));
+ipcHandle('picker:open', () => (pickerWin && !pickerWin.isDestroyed() && pickerMailTo ? { to: pickerMailTo, recipients: mailToRecipients(pickerMailTo), accounts: pickerAccounts() } : null));
 ipcOn('picker:pick', (p) => {
   const mailto = pickerMailTo;
   const acct = p && accountRecord(String(p.id));
@@ -2606,7 +2726,6 @@ app.on('web-contents-created', (_e, wc) => {
   });
   wc.on('before-mouse-event', (_e, mouse) => {
     if (mouse.type !== 'mouseMove') lastInput.set(wc, Date.now());
-    if (mouse.type === 'mouseUp') setTimeout(() => refreshEditableFocus(wc), 150); // focus follows the click
   });
   // The Back and Forward buttons of a mouse come as commands on Windows.
   wc.on('app-command', (_e, command) => {
@@ -2641,6 +2760,31 @@ function argWithMailTo(argv) {
   return (argv || []).find((a) => typeof a === 'string' && /^mailto:/i.test(a));
 }
 
+let pendingMailTo = null;
+let resumeTimer = null;
+
+function registerPowerHandlers() {
+  if (DIAGNOSTIC) return;
+  powerMonitor.on('suspend', () => windowSeen(false));
+  powerMonitor.on('lock-screen', () => windowSeen(false));
+  powerMonitor.on('unlock-screen', () => {
+    if (win && !win.isDestroyed() && win.isVisible() && !win.isMinimized()) windowSeen(true);
+  });
+  powerMonitor.on('resume', () => {
+    clearTimeout(resumeTimer);
+    resumeTimer = setTimeout(() => {
+      resumeTimer = null;
+      if (!win || win.isDestroyed()) return;
+      for (const [id, rec] of views) {
+        if (removingAccounts.has(id)) continue;
+        if (providerOf(id).feed) pollFeed(id);
+        if (rec.view && !rec.checking && rec.loadFailed) loadAccount(id, rec);
+      }
+    }, 3000);
+    resumeTimer.unref?.();
+  });
+}
+
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -2659,11 +2803,11 @@ if (!app.requestSingleInstanceLock()) {
     if (app.isPackaged && !DIAGNOSTIC) registerMailClient().catch(() => {}); // Windows lists Minimail among its mail apps from now on
     syncLoginItem();
     createTray();
+    pendingMailTo = !DIAGNOSTIC ? argWithMailTo(process.argv) || null : null;
     createWindow();
+    registerPowerHandlers();
     scheduleReleaseCheck();
     if (DIAGNOSTIC !== '--bench') startAccounts(); // the measurement rig loads accounts on its own timetable
-    const mailto = argWithMailTo(process.argv);
-    if (mailto && !DIAGNOSTIC) setTimeout(() => mailToFromOutside(mailto), 4000); // once the window has had time to come up
     if (DIAGNOSTIC) {
       const target = {
         get win() {

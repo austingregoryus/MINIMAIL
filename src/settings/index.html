@@ -143,9 +143,21 @@
       <div class="row">
         <div>
           <div class="label">Auto-sleep background Gmail accounts</div>
-          <div class="hint">Unload Gmail accounts you haven&#8217;t used for 10 minutes to free memory. They keep checking for new mail; clicking one reloads it. Other services can only be checked while open, so they stay loaded unless the switch below is on.</div>
+          <div class="hint">Unload Gmail accounts you haven&#8217;t used for a while to free memory. They keep checking for new mail; clicking one reloads it. Other services can only be checked while open, so they stay loaded unless the switch below is on.</div>
         </div>
         <button class="toggle" id="p-sleepAccounts" type="button" aria-label="Auto-sleep background Gmail accounts"></button>
+      </div>
+
+      <div class="row">
+        <div>
+          <div class="label">Sleep after</div>
+          <div class="hint">How long an idle account stays loaded before unloading.</div>
+        </div>
+        <select id="sleep-minutes" aria-label="Sleep after">
+          <option value="5">5 minutes</option>
+          <option value="10">10 minutes</option>
+          <option value="30">30 minutes</option>
+        </select>
       </div>
 
       <div class="row">

@@ -157,9 +157,30 @@ function buildNameRow(account) {
     if (e.key === 'Enter') input.blur();
   });
 
-  row.append(parts.avatar, text, swatches);
-  return { id: account.id, el: row, ...parts, input, address, swatches, none, colors };
+  const moveCol = document.createElement('div');
+  moveCol.className = 'move-col';
+  const makeMove = (dir, glyph, label) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'move-btn';
+    btn.textContent = glyph;
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.addEventListener('click', () => {
+      pendingMoveFocus = { id: account.id, dir };
+      api.reorderAccount(account.id, dir);
+    });
+    return btn;
+  };
+  const moveUp = makeMove('up', '\u25B2', 'Move account up');
+  const moveDown = makeMove('down', '\u25BC', 'Move account down');
+  moveCol.append(moveUp, moveDown);
+
+  row.append(moveCol, parts.avatar, text, swatches);
+  return { id: account.id, el: row, ...parts, input, address, swatches, none, colors, moveCol, moveUp, moveDown };
 }
+
+let pendingMoveFocus = null;
 
 function setToggle(btn, on) {
   btn.classList.toggle('on', on);
@@ -218,7 +239,19 @@ function renderAccounts(accounts) {
     naming.swatches.setAttribute('aria-label', `Colour for ${called}`);
     naming.none.setAttribute('aria-pressed', String(!a.ring));
     for (const { button, color } of naming.colors) button.setAttribute('aria-pressed', String(a.ring === color));
+    const multi = accounts.length > 1;
+    naming.moveCol.hidden = !multi;
+    naming.moveUp.disabled = i === 0;
+    naming.moveDown.disabled = i === accounts.length - 1;
+    naming.moveUp.setAttribute('aria-label', `Move ${called} up`);
+    naming.moveDown.setAttribute('aria-label', `Move ${called} down`);
   });
+  if (pendingMoveFocus) {
+    const moved = nameRows.find((r) => r.id === pendingMoveFocus.id);
+    const targetBtn = moved && (pendingMoveFocus.dir === 'up' ? (moved.moveUp.disabled ? moved.moveDown : moved.moveUp) : (moved.moveDown.disabled ? moved.moveUp : moved.moveDown));
+    pendingMoveFocus = null;
+    if (targetBtn && !targetBtn.disabled) targetBtn.focus();
+  }
   // The window is sized to its content, and the rows have only now got their second line.
   if (refit) api.fit();
 }
@@ -340,20 +373,46 @@ updateAction.addEventListener('click', () => {
   else api.checkForRelease();
 });
 
+function setRowDisabled(control, disabled) {
+  if (!control) return;
+  control.disabled = disabled;
+  control.closest('.row')?.classList.toggle('disabled', disabled);
+}
+
+function renderPrefs(prefs = {}) {
+  for (const key of APP_KEYS) {
+    const btn = document.getElementById('p-' + key);
+    if (btn) setToggle(btn, !!prefs[key]);
+  }
+  const sleepSelect = document.getElementById('sleep-minutes');
+  if (sleepSelect && prefs.sleepMinutes) sleepSelect.value = String(prefs.sleepMinutes);
+  const sleepOff = !prefs.sleepAccounts;
+  setRowDisabled(sleepSelect, sleepOff);
+  setRowDisabled(document.getElementById('p-dozeOthers'), sleepOff);
+  setRowDisabled(document.getElementById('p-sleepWhenAway'), sleepOff);
+  setRowDisabled(document.getElementById('p-startHidden'), !prefs.launchOnStartup || !prefs.closeToTray);
+}
+
 async function init() {
   document.getElementById('version').textContent = await api.getVersion();
   const { accounts, prefs } = await api.list();
   renderAccounts(accounts);
   renderComposeFrom(accounts, prefs.composeFrom);
   renderUpdate(prefs.update);
+  renderPrefs(prefs);
   for (const key of APP_KEYS) {
     const btn = document.getElementById('p-' + key);
-    setToggle(btn, !!prefs[key]);
     btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
       const updated = await api.setPref(key, !btn.classList.contains('on'));
-      if (updated) setToggle(btn, !!updated[key]);
+      if (updated) renderPrefs(updated);
     });
   }
+  const sleepSelect = document.getElementById('sleep-minutes');
+  sleepSelect.addEventListener('change', async () => {
+    const updated = await api.setPref('sleepMinutes', Number(sleepSelect.value));
+    if (updated) renderPrefs(updated);
+  });
 
   const select = document.getElementById('compose-from');
   select.addEventListener('change', async () => {
@@ -374,6 +433,12 @@ async function init() {
     copy.textContent = count ? `Copied ${count} steps` : 'Nothing recorded yet';
     setTimeout(() => (copy.textContent = 'Copy activity'), 1800);
   });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const active = document.activeElement;
+    if (active && (active.tagName === 'INPUT' || active.tagName === 'SELECT')) active.blur();
+    else window.close();
+  });
 }
 
 init();
@@ -381,6 +446,7 @@ api.onState((state) => {
   renderAccounts(state.accounts || []);
   renderComposeFrom(state.accounts || [], (state.prefs || {}).composeFrom);
   renderUpdate((state.prefs || {}).update);
+  renderPrefs(state.prefs || {});
 });
 // "Five minutes ago" goes stale while the window is open.
 setInterval(() => {

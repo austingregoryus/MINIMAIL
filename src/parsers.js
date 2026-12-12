@@ -397,6 +397,34 @@ function cleanColor(value) {
   return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : null;
 }
 
+// Formatted recipient list from a mailto: URL (pathname + ?to= query param).
+function mailToRecipients(mailtoUrl) {
+  const m = parseMailTo(mailtoUrl);
+  if (!m || !m.to) return '';
+  return m.to.split(',').map((s) => s.trim()).filter(Boolean).join(', ');
+}
+
+// Reorder an account list by moving `id` one step up (-1) or down (+1).
+// Returns a new array, or null if the move is invalid or already at the edge.
+function reorderAccounts(accounts, id, direction) {
+  if (!Array.isArray(accounts) || (direction !== 'up' && direction !== 'down')) return null;
+  const from = accounts.findIndex((a) => a && a.id === id);
+  if (from < 0) return null;
+  const to = from + (direction === 'up' ? -1 : 1);
+  if (to < 0 || to >= accounts.length) return null;
+  const next = accounts.slice();
+  [next[from], next[to]] = [next[to], next[from]];
+  return next;
+}
+
+// Idle auto-sleep delay in minutes: one of the offered choices, else the default.
+const SLEEP_MINUTES_CHOICES = [5, 10, 30];
+const DEFAULT_SLEEP_MINUTES = 10;
+function cleanSleepMinutes(value) {
+  const n = Number(value);
+  return SLEEP_MINUTES_CHOICES.includes(n) ? n : DEFAULT_SLEEP_MINUTES;
+}
+
 module.exports = {
   parseInboxCount,
   parseEmail,
@@ -408,6 +436,7 @@ module.exports = {
   sanitizeFilename,
   parseMailTo,
   mailToComposeUrl,
+  mailToRecipients,
   createRiseTracker,
   riseStep,
   RISE_SETTLE_MS,
@@ -428,4 +457,8 @@ module.exports = {
   loginItemArgs,
   cleanName,
   cleanColor,
+  reorderAccounts,
+  SLEEP_MINUTES_CHOICES,
+  DEFAULT_SLEEP_MINUTES,
+  cleanSleepMinutes,
 };

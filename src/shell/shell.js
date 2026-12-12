@@ -7,6 +7,8 @@ const collapseBtn = document.getElementById('collapse');
 const accountText = document.getElementById('account');
 const unreadChip = document.getElementById('unread');
 const accountButtons = new Map();
+const accountRendered = new Map();
+let collapseBaseTitle = 'Hide sidebar (Ctrl+Shift+B in Minimail controls)';
 
 function tooltip(a, index) {
   // Its name where it has one, then the address it is reached by, and the service.
@@ -75,7 +77,9 @@ function showMute() {
       ? 'Notifications muted until you turn them back on'
       : `Notifications muted — ${remainingLabel(left)} left`;
   // With the sidebar collapsed the speaker is out of sight: say so on the strip instead.
-  if (document.body.classList.contains('collapsed')) collapseBtn.title += muted ? ' — notifications muted' : '';
+  collapseBtn.title = document.body.classList.contains('collapsed') && muted
+    ? `${collapseBaseTitle} — notifications muted`
+    : collapseBaseTitle;
   // The remaining time in the tooltip has to keep counting down.
   clearTimeout(muteTick);
   muteTick = null;
@@ -105,6 +109,7 @@ function render(state) {
     restoreFocus ||= button === document.activeElement;
     button.remove();
     accountButtons.delete(id);
+    accountRendered.delete(id);
   }
   accounts.forEach((a, i) => {
     let b = accountButtons.get(a.id);
@@ -119,8 +124,11 @@ function render(state) {
       accountButtons.set(a.id, b);
     }
     if (root.children[i] !== b) root.insertBefore(b, root.children[i] || null);
+    const slice = JSON.stringify({ i, ...a });
+    if (accountRendered.get(a.id) === slice) return;
+    accountRendered.set(a.id, slice);
     b.replaceChildren();
-    b.className = 'acct' + (a.active ? ' active' : '') + (a.asleep ? ' asleep' : '') + (a.loading ? ' loading' : '') + (a.signedOut ? ' signed-out' : '');
+    b.className = 'acct' + (a.active ? ' active' : '') + (a.asleep ? ' asleep' : '') + (a.loading ? ' loading' : '') + (a.signedOut ? ' signed-out' : '') + (a.loadFailed ? ' load-failed' : '');
     b.style.background = a.color;
     // A colour chosen in Settings is worn as a ring inside the edge of the avatar.
     if (a.ring) b.style.setProperty('--ring', a.ring);
@@ -153,6 +161,11 @@ function render(state) {
       chip.className = 'signed';
       chip.textContent = '!';
       b.appendChild(chip);
+    } else if (a.loadFailed) {
+      const chip = document.createElement('span');
+      chip.className = 'failed';
+      chip.textContent = '!';
+      b.appendChild(chip);
     }
     if (a.showCount !== false && (a.count || a.countStale)) {
       const dot = document.createElement('span');
@@ -170,7 +183,8 @@ function render(state) {
   const collapsed = prefs.sidebarCollapsed === true;
   document.body.classList.toggle('collapsed', collapsed);
   collapseBtn.innerHTML = collapsed ? collapsedChevron : '\u2039';
-  collapseBtn.title = `${collapsed ? 'Show' : 'Hide'} sidebar (Ctrl+Shift+B in Minimail controls)`;
+  collapseBaseTitle = `${collapsed ? 'Show' : 'Hide'} sidebar (Ctrl+Shift+B in Minimail controls)`;
+  collapseBtn.title = collapseBaseTitle;
 
   mutedUntil = Number(prefs.mutedUntil) || 0;
   showMute();
@@ -317,6 +331,7 @@ document.getElementById('find-close').addEventListener('click', () => api.findCl
 // "Sound but no pop-up" needs a sound of our own: a short two-note chime,
 // synthesised here so that no sound file is needed.
 let audio = null;
+let audioSuspendTimer = null;
 function playChime() {
   try {
     const Context = window.AudioContext || window.webkitAudioContext;
@@ -336,6 +351,11 @@ function playChime() {
       tone.start(t0 + at);
       tone.stop(t0 + at + 0.4);
     }
+    // Release the OS audio thread/stream once the chime finishes.
+    clearTimeout(audioSuspendTimer);
+    audioSuspendTimer = setTimeout(() => {
+      if (audio && audio.state === 'running') audio.suspend().catch(() => {});
+    }, 700);
   } catch {
     /* no audio output available: nothing to play */
   }

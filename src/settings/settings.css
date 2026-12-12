@@ -36,6 +36,8 @@ main { display: flex; flex-direction: column; gap: 18px; }
 }
 .row:not([hidden]) ~ .row { border-top: 1px solid #26282e; }
 .row:hover { background: rgba(255, 255, 255, 0.025); }
+.row.disabled { opacity: 0.5; }
+.row.disabled:hover { background: transparent; }
 .row > div { flex: 1; min-width: 0; } /* the words take all the room the control leaves */
 .label { font-size: 14px; line-height: 1.35; }
 .hint { font-size: 12px; color: #9aa0a6; margin-top: 1px; line-height: 1.4; }
@@ -80,6 +82,15 @@ main { display: flex; flex-direction: column; gap: 18px; }
 .name-input:hover { border-color: #4a4e57; }
 .name-input:focus { outline: none; border-color: #8ab4f8; }
 .swatches { flex: none; display: flex; gap: 5px; }
+.move-col { flex: none; display: flex; flex-direction: column; gap: 2px; width: 20px; }
+.move-btn {
+  width: 20px; height: 15px; padding: 0; border: none; border-radius: 4px;
+  background: transparent; color: #9aa0a6; font-size: 9px; line-height: 1;
+  cursor: pointer; display: flex; align-items: center; justify-content: center;
+}
+.move-btn:hover:not(:disabled) { background: #2c2f36; color: #e8eaed; }
+.move-btn:disabled { opacity: 0.25; cursor: default; }
+.move-btn:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
 .swatch {
   position: relative; width: 20px; height: 20px; padding: 0;
   border: none; border-radius: 50%; background: var(--swatch); cursor: pointer;
@@ -137,6 +148,9 @@ main { display: flex; flex-direction: column; gap: 18px; }
 .toggle.on { background: #8ab4f8; }
 .toggle.on:hover { background: #aecbfa; }
 .toggle.on::after { left: 21px; background: #1b1c22; }
+.toggle:disabled { cursor: default; }
+.toggle:disabled:hover { background: #3c4043; }
+.toggle.on:disabled:hover { background: #8ab4f8; }
 .toggle:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 2px; }
 
 /* The wordmark: MINIMAL with one more letter, which is the one in colour */

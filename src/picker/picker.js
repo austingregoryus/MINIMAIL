@@ -18,8 +18,9 @@ function avatar(a) {
   const box = document.createElement('span');
   box.className = 'avatar';
   const face = document.createElement('span');
-  face.className = 'face';
+  face.className = 'face' + (a.ring ? ' ring' : '');
   face.style.background = a.color;
+  if (a.ring) face.style.setProperty('--ring', a.ring);
   const mark = providerSvg(a, 'mark');
   if (a.avatar) {
     const img = document.createElement('img');
@@ -27,11 +28,11 @@ function avatar(a) {
     img.alt = '';
     img.draggable = false;
     face.appendChild(img);
-  } else if (named || !mark) face.textContent = (named ? a.label[0] : (a.providerName || '?')[0]).toUpperCase();
+  } else if (a.name || named || !mark) face.textContent = Array.from(a.name || (named ? a.label : a.providerName || '?'))[0].toUpperCase();
   else face.appendChild(mark);
   box.appendChild(face);
   // The badge would only repeat an avatar that already shows the service.
-  if (a.avatar || named) {
+  if (a.avatar || a.name || named) {
     const badge = document.createElement('span');
     badge.className = 'provider';
     badge.style.background = a.providerColor;
@@ -57,21 +58,22 @@ async function init() {
   const open = await api.pickerOpen();
   if (!open) return;
   const list = document.getElementById('accounts');
-  const to = recipientsOf(open.to);
+  const to = typeof open.recipients === 'string' ? open.recipients : recipientsOf(open.to);
   document.getElementById('to').textContent = to ? `To ${to}` : 'A new email';
-  const buttons = (open.accounts || []).map((a, i) => {
+  const buttons = (open.accounts || []).map((a) => {
     const row = document.createElement('button');
     row.type = 'button';
     row.className = 'acct';
     row.appendChild(avatar(a));
     const who = document.createElement('span');
     who.className = 'who';
+    const named = /@/.test(a.label || '');
     const label = document.createElement('span');
     label.className = 'label';
-    label.textContent = a.label || a.providerName || 'Account';
+    label.textContent = a.name || a.label || a.providerName || 'Account';
     const service = document.createElement('span');
     service.className = 'service';
-    service.textContent = a.providerName || '';
+    service.textContent = a.name && named ? `${a.label} \u00b7 ${a.providerName || ''}` : a.providerName || '';
     who.append(label, service);
     row.appendChild(who);
     row.title = `Send from ${label.textContent}`;

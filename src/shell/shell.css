@@ -48,8 +48,14 @@ body { font-family: system-ui, 'Segoe UI', sans-serif; }
 #dl-toast button.ghost { background: #3c4043; color: #e8eaed; }
 #dl-toast button.ghost:hover { background: #4d5156; }
 #dl-toast button.close { width: 22px; padding: 3px 0; font-size: 10px; line-height: 1; }
+#dl-toast button:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
 /* While the find box is open, a download toast slides in to the left of it */
-body.finding #dl-toast { right: 462px; }
+body.finding #dl-toast { right: 462px; max-width: calc(100% - 620px); }
+@media (max-width: 900px) {
+  #find { width: 220px; }
+  body.finding #dl-toast { right: 382px; max-width: calc(100% - 530px); }
+  body.finding #dl-file { max-width: 110px; }
+}
 
 /* find box — in the title bar too, the one strip the views never cover. Hidden
    and inert until Ctrl+F; what it looks for is the page's own business. */
@@ -103,6 +109,7 @@ body.finding #dl-toast { right: 462px; }
   opacity: 0.75; transition: opacity 0.12s, box-shadow 0.12s;
 }
 .acct:hover { opacity: 1; }
+.acct:focus-visible { opacity: 1; outline: 2px solid #8ab4f8; outline-offset: 2px; }
 .acct.active { opacity: 1; box-shadow: 0 0 0 2px #17181c, 0 0 0 3.5px #8ab4f8; }
 /* Unloaded (auto-sleep, or never loaded): dimmed until clicked; loading: pulsing until Gmail is up */
 .acct.asleep:not(.loading) { opacity: 0.45; }
@@ -152,6 +159,16 @@ body.finding #dl-toast { right: 462px; }
   font-size: 11px; font-weight: 800; line-height: 17px; text-align: center;
   box-shadow: 0 0 0 2px #17181c;
 }
+/* Load failed: red "!" at the lower-right corner so retryable errors are visible at a glance. */
+.acct.load-failed:not(.loading) { opacity: 0.7; }
+.acct.load-failed:not(.loading):hover { opacity: 1; }
+.acct .failed {
+  position: absolute; right: -5px; bottom: -5px; z-index: 2;
+  width: 17px; height: 17px; border-radius: 50%;
+  background: #ea4335; color: #fff;
+  font-size: 11px; font-weight: 800; line-height: 17px; text-align: center;
+  box-shadow: 0 0 0 2px #17181c;
+}
 
 .spacer { flex: 1; }
 
@@ -164,6 +181,7 @@ body.finding #dl-toast { right: 462px; }
   transition: background 0.12s, color 0.12s;
 }
 #add:hover, #collapse:hover, #settings:hover, #mute:hover { background: #303339; color: #e8eaed; }
+#add:focus-visible, #collapse:focus-visible, #settings:focus-visible, #mute:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 2px; }
 /* Notifications muted for every account: the speaker stays lit so it isn't forgotten */
 #mute.muted { color: #8ab4f8; background: #27374f; }
 #mute.muted:hover { background: #324564; }
@@ -201,3 +219,4 @@ body.empty #welcome { display: flex; }
   font-size: 14px; font-weight: 600; cursor: pointer;
 }
 #welcome-add:hover { background: #aecbfa; }
+#welcome-add:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 2px; }

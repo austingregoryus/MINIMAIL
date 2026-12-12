@@ -82,11 +82,17 @@ function badgeImage(n) {
 
 // The icon next to the clock: the app's own, with the same count on it as the
 // taskbar badge has, in its lower-right corner. Drawn at the size asked for,
-// which is 16 pixels times the screen's scale.
+// which is 16 pixels times the screen's scale. Cached per base icon + (count, size).
+const trayCache = new WeakMap();
+const TRAY_CACHE_LIMIT = 120;
 function trayImage(icon, n, size) {
+  const clamped = !n || n <= 0 ? 0 : Math.min(n, 99);
+  const key = `${clamped}@${size}`;
+  let byKey = trayCache.get(icon);
+  if (byKey && byKey.has(key)) return byKey.get(key);
   const base = icon.resize({ width: size, height: size }).toBitmap();
   const out = Buffer.from(base);
-  const disc = badgeImage(n);
+  const disc = badgeImage(clamped);
   if (disc) {
     const b = Math.max(10, Math.round(size * 0.62));
     const mark = disc.resize({ width: b, height: b }).toBitmap();
@@ -103,7 +109,14 @@ function trayImage(icon, n, size) {
       }
     }
   }
-  return nativeImage.createFromBitmap(out, { width: size, height: size });
+  const img = nativeImage.createFromBitmap(out, { width: size, height: size });
+  if (!byKey) {
+    byKey = new Map();
+    trayCache.set(icon, byKey);
+  }
+  byKey.set(key, img);
+  if (byKey.size > TRAY_CACHE_LIMIT) byKey.delete(byKey.keys().next().value);
+  return img;
 }
 
 module.exports = { badgeImage, dotImage, trayImage };
