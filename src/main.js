@@ -117,7 +117,35 @@ const pollInterval = () => Number(process.env.MINIMAIL_POLL_MS) || 60 * 1000;
 const signInSettleDelay = () => Number(process.env.MINIMAIL_SIGNIN_MS) || 4000;
 const FEED_RETRY_MS = 10000; // when the title saw new mail that the feed has not listed yet
 
-const log = (...args) => console.log(...args);
+// Errors and a few app-level events also go to logs/main.log in the profile,
+// so a crash or a failure can be looked at after the fact. Nothing about mail,
+// links or addresses is written there: those stay in the in-memory activity list.
+const LOG_MAX_BYTES = 512 * 1024; // past this, main.log becomes main.old.log and a new one starts
+let logFile = null;
+function writeLog(line) {
+  try {
+    if (!logFile) {
+      logFile = path.join(app.getPath('userData'), 'logs', 'main.log');
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    }
+    try {
+      if (fs.statSync(logFile).size > LOG_MAX_BYTES) fs.renameSync(logFile, logFile.replace(/\.log$/, '.old.log'));
+    } catch {
+      // no log yet
+    }
+    fs.appendFileSync(logFile, `${new Date().toISOString()} ${line}\n`);
+  } catch {
+    // a log that cannot be written must never take the app down with it
+  }
+}
+
+const log = (...args) => {
+  console.log(...args);
+  writeLog(args.map((a) => String(a)).join(' '));
+};
+const errorText = (err) => String((err && err.stack) || err).slice(0, 2000);
+process.on('uncaughtException', (err) => log('[error] uncaught exception:', errorText(err)));
+process.on('unhandledRejection', (reason) => log('[error] unhandled rejection:', errorText(reason)));
 const debug = (...args) => {
   if (DEBUG) console.log(...args);
 };
@@ -923,7 +951,15 @@ function attachView(id) {
   });
   wc.on('render-process-gone', () => {
     const rec = views.get(id);
-    if (!rec || Date.now() - rec.lastCrash < 15000) return; // don't loop on a crash loop
+    if (!rec || rec.view !== view) return;
+    if (Date.now() - rec.lastCrash < 15000) {
+      // Crashed again straight after the reload: stop reloading, and show the account as failed
+      // so its sidebar entry says so and "Reload" is there to try again by hand.
+      rec.loading = false;
+      rec.loadFailed = true;
+      pushAccounts();
+      return;
+    }
     rec.lastCrash = Date.now();
     setTimeout(() => {
       const r = views.get(id);
@@ -2484,6 +2520,16 @@ function createWindow() {
     win.on('show', () => windowSeen(true));
     win.on('restore', () => windowSeen(true));
   }
+  // Windows shutting down or signing out sends no before-quit: write any change still waiting to be saved.
+  win.on('session-end', () => {
+    log('[quit] Windows session ending');
+    saveSettings();
+  });
+  // Hiding the window takes its taskbar button away, overlay badge and all: put the badge back on it.
+  win.on('show', () => {
+    lastWinBadgeKey = null;
+    updateBadge();
+  });
   win.on('close', (event) => {
     // With "keep running" on, the X and Ctrl+W only take the window out of sight: Minimail goes on
     // checking for mail, the icon next to the clock is the way back in, and quitting is on its menu.
@@ -2762,15 +2808,24 @@ function argWithMailTo(argv) {
 
 let pendingMailTo = null;
 let resumeTimer = null;
+let screenLocked = false;
 
 function registerPowerHandlers() {
   if (DIAGNOSTIC) return;
+  const shownNow = () => !!win && !win.isDestroyed() && win.isVisible() && !win.isMinimized();
   powerMonitor.on('suspend', () => windowSeen(false));
-  powerMonitor.on('lock-screen', () => windowSeen(false));
+  powerMonitor.on('lock-screen', () => {
+    screenLocked = true;
+    windowSeen(false);
+  });
   powerMonitor.on('unlock-screen', () => {
-    if (win && !win.isDestroyed() && win.isVisible() && !win.isMinimized()) windowSeen(true);
+    screenLocked = false;
+    if (shownNow()) windowSeen(true);
   });
   powerMonitor.on('resume', () => {
+    // A wake without the lock screen sends no unlock-screen: the window is in sight again if it is shown.
+    // A wake onto the lock screen waits for unlock-screen instead.
+    if (!screenLocked && shownNow()) windowSeen(true);
     clearTimeout(resumeTimer);
     resumeTimer = setTimeout(() => {
       resumeTimer = null;
@@ -2796,7 +2851,18 @@ if (!app.requestSingleInstanceLock()) {
     const mailto = argWithMailTo(argv);
     if (mailto) mailToFromOutside(mailto);
   });
+  // A page or helper process that ends other than cleanly is noted in the log.
+  app.on('render-process-gone', (_e, wc, details) => {
+    const id = accountIdFor(wc);
+    const which = id ? `account ${id}` : wc === win?.webContents ? 'main window' : wc === settingsWin?.webContents ? 'settings' : 'other page';
+    log('[crash] page process gone:', which, details.reason, `exit ${details.exitCode}`);
+  });
+  app.on('child-process-gone', (_e, details) => {
+    if (details.reason === 'clean-exit') return;
+    log('[crash] helper process gone:', details.type, details.name || '', details.reason, `exit ${details.exitCode}`);
+  });
   app.whenReady().then(() => {
+    log('[start]', APP_NAME, app.getVersion(), `electron ${process.versions.electron}`, DIAGNOSTIC || '');
     app.setAppUserModelId(APP_ID);
     loadSettings(); // before anything below: they decide what the login item should be
     armMuteExpiry(); // a mute set before this launch may run out while the app is open
