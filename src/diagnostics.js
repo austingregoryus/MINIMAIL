@@ -1808,6 +1808,19 @@ async function shot(target) {
   if (ofSettings && process.env.SHOT_MAIL_STATUS) {
     target.settingsWin.webContents.send('mail:status', { supported: true, registered: process.env.SHOT_MAIL_STATUS !== 'none', default: process.env.SHOT_MAIL_STATUS === 'default' });
   }
+  // SHOT_PAGE=<html file> puts a made-up page where the account being shown would be
+  // (scripts/demo-inbox.html for the README): a shot otherwise loads no mail page at all.
+  let shotPage = null;
+  if (process.env.SHOT_PAGE && !ofSettings && !ofPicker) {
+    const { WebContentsView } = require('electron');
+    const page = (shotPage = new WebContentsView({ webPreferences: { sandbox: true, javascript: false } }));
+    page.setBackgroundColor('#1e1f24');
+    target.win.contentView.addChildView(page);
+    const [w, h] = target.win.getContentSize();
+    const x = target.settings.sidebarCollapsed ? 16 : 56;
+    page.setBounds({ x, y: 40, width: w - x, height: h - 40 });
+    await page.webContents.loadFile(path.resolve(process.env.SHOT_PAGE)).catch(() => {});
+  }
   if (process.env.SHOT_FIND) {
     // The find box as it looks with a search under way. Nothing is searched here: the words and the count are put in.
     target.win.webContents.send('find:show');
@@ -1819,7 +1832,25 @@ async function shot(target) {
   const metrics = await w.webContents.executeJavaScript(METRICS);
   console.log('[shot] metrics = ' + JSON.stringify(metrics));
   const out = process.env.SHOT_OUT || path.join(os.tmpdir(), ofSettings ? 'minimail-settings-shot.png' : 'minimail-shot.png');
-  fs.writeFileSync(out, (await w.webContents.capturePage()).toPNG());
+  let image = await w.webContents.capturePage();
+  if (shotPage) {
+    // A capture of the window's own page leaves out the views laid over it: draw the made-up page in.
+    const b = shotPage.getBounds();
+    const scale = image.getSize().width / target.win.getContentSize()[0];
+    const size = image.getSize();
+    const pageImage = (await shotPage.webContents.capturePage()).resize({ width: Math.round(b.width * scale), height: Math.round(b.height * scale) });
+    const base = Buffer.from(image.toBitmap());
+    const top = pageImage.toBitmap();
+    const pw = pageImage.getSize().width;
+    const ph = pageImage.getSize().height;
+    const ox = Math.round(b.x * scale);
+    const oy = Math.round(b.y * scale);
+    for (let y = 0; y < ph && oy + y < size.height; y++) {
+      top.copy(base, ((oy + y) * size.width + ox) * 4, y * pw * 4, (y * pw + Math.min(pw, size.width - ox)) * 4);
+    }
+    image = nativeImage.createFromBitmap(base, size);
+  }
+  fs.writeFileSync(out, image.toPNG());
   console.log('[shot] saved ' + out);
   app.exit(0);
 }

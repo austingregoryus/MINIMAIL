@@ -13,7 +13,8 @@
   <a href="#development">Development</a>
 </p>
 
-<img src="docs/media/window.png" alt="Minimail's window: a title bar with the logo, the active account and the unread total; a sidebar of three accounts, each with its service's badge and unread count; and a Gmail inbox" width="100%">
+<img src="docs/media/window.png" alt="Minimail's window: a title bar with the logo, the active account and the unread total; a sidebar of three accounts, each with its service's badge and unread count, one of them dimmed because it is asleep; and a sample inbox page with made-up messages" width="100%">
+<p align="center"><sub>Every account, address and message in these pictures is made up. The inbox is a sample page standing in for a service's own.</sub></p>
 
 *Three accounts, two Gmail and one Proton Mail, each with its service's badge and unread count. The mail is pixelated for the screenshot; the account names are made up.*
 
@@ -82,18 +83,33 @@ The installer installs for the current user only and is unsigned, so Windows Sma
 
 <table>
 <tr>
-<td width="50%"><img src="docs/media/settings.png" alt="Minimail's Settings window: its sections listed down the left (Accounts, Notifications, Email links, Memory, General, About) and Accounts shown beside them, with a name and a colour for each account" width="360"></td>
 <td width="50%"><img src="docs/media/welcome.png" alt="Minimail the first time it runs: the wordmark, 'One window for all your web mail', and an Add an account button"></td>
+<td width="50%" align="center"><img src="docs/media/picker.png" alt="Minimail's Send email from window: who the email is for, one row per account with its avatar and service badge, an Always use this account box, and Cancel" width="300"></td>
 </tr>
 <tr>
-<td align="center"><sub>Accounts, the per-account notification switches, and the app's own, in groups.</sub></td>
 <td align="center"><sub>The first run.</sub></td>
+<td align="center"><sub>An email link clicked outside Minimail: which account should send?</sub></td>
+</tr>
+</table>
+
+### Settings
+
+<table>
+<tr>
+<td width="50%"><img src="docs/media/settings.png" alt="Minimail's Settings on Accounts: its sections listed down the left, and a name and a colour for each account beside them"></td>
+<td width="50%"><img src="docs/media/settings-notifications.png" alt="Minimail's Settings on Notifications: one row per account with its Unread count, Sound and Pop-up switches"></td>
 </tr>
 <tr>
-<td colspan="2" align="center"><img src="docs/media/picker.png" alt="Minimail's Send email from window: who the email is for, one row per account with its avatar and service badge, an Always use this account box, and Cancel" width="300"></td>
+<td align="center"><sub>Accounts: a name and a colour for each, and their order.</sub></td>
+<td align="center"><sub>Notifications: what each account does when mail arrives.</sub></td>
 </tr>
 <tr>
-<td colspan="2" align="center"><sub>An email link clicked outside Minimail: which account should send?</sub></td>
+<td width="50%"><img src="docs/media/settings-memory.png" alt="Minimail's Settings on Memory: prefetch, auto-sleep and how long until it, and the switches that unload more"></td>
+<td width="50%"><img src="docs/media/settings-about.png" alt="Minimail's Settings on About: the logo and version, whether a newer release is out, the Check for new releases switch, and Copy activity"></td>
+</tr>
+<tr>
+<td align="center"><sub>Memory: which pages unload, and when.</sub></td>
+<td align="center"><sub>About: the version, updates, and troubleshooting.</sub></td>
 </tr>
 </table>
 
@@ -258,7 +274,7 @@ MINIMAIL_ALLOW_ACCOUNT_PAGES=1 MINIMAIL_BENCH_PROFILE=<a copy of the profile> np
 npm run banner      # docs/media/banner.png, from the app's own logo, wordmark and marks
 ```
 
-`npx electron . --shot` renders the sidebar with the synthetic accounts in `scripts/demo-settings.json`. Set `SHOT=settings` to capture Settings (with `SHOT_MAIL_STATUS` set to `registered`, `default` or `none` for what its mail-app row says), `SHOT=welcome` to capture the welcome screen, or `SHOT=picker` to capture the *Send email from* window (with `SHOT_MAILTO` for the link it asks about), and `SHOT_FIND=1` to capture the window with the find box open (`docs/media/find.png` is that picture's title bar). Use synthetic fixtures for screenshots intended for publication. The benchmark's `shot` plan captures offscreen and may contain provider-specific content from the profile copy.
+`npx electron . --shot` renders the sidebar with the synthetic accounts in `scripts/demo-settings.json`, whose `previewCount` and `previewLoaded` say what unread count each shows and whether it shows as loaded rather than asleep. Set `SHOT_PAGE=scripts/demo-inbox.html` to put the made-up inbox page where the account being shown would be (`docs/media/window.png` is that shot). Set `SHOT=settings` to capture Settings (with `SHOT_SECTION` set to `accounts`, `notifications`, `email`, `memory`, `general` or `about` for the section shown, and `SHOT_MAIL_STATUS` set to `registered`, `default` or `none` for what its mail-app row says), `SHOT=welcome` to capture the welcome screen, or `SHOT=picker` to capture the *Send email from* window (with `SHOT_MAILTO` for the link it asks about), and `SHOT_FIND=1` to capture the window with the find box open (`docs/media/find.png` is that picture's title bar). Use synthetic fixtures for screenshots intended for publication. The benchmark's `shot` plan captures offscreen and may contain provider-specific content from the profile copy.
 
 ### Timing overrides, for tests
 

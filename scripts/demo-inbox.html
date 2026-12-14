@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Inbox (3) - alex@example.com</title>
+<!--
+  A made-up mail page for README screenshots (SHOT_PAGE in the --shot harness).
+  It stands in for a service's own inbox: generic on purpose, no service's look
+  or name, and every person, address and message in it is invented.
+-->
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  :root { color-scheme: dark; }
+  html, body { height: 100%; }
+  body {
+    display: grid; grid-template-columns: 216px 400px 1fr; grid-template-rows: 60px 1fr;
+    background: #1e1f24; color: #e3e5e8; font: 13px/1.4 system-ui, 'Segoe UI', sans-serif; overflow: hidden;
+  }
+  header {
+    grid-column: 1 / -1; display: flex; align-items: center; gap: 18px; padding: 0 18px;
+    border-bottom: 1px solid #2c2e35;
+  }
+  .brand { width: 198px; display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; color: #e3e5e8; }
+  .brand i { width: 26px; height: 26px; border-radius: 7px; background: linear-gradient(135deg, #7aa7f5, #a28bf0); }
+  .search {
+    flex: 1; max-width: 620px; height: 38px; border-radius: 19px; background: #2a2c33;
+    display: flex; align-items: center; padding: 0 16px; color: #8d929a;
+  }
+  .me { margin-left: auto; width: 32px; height: 32px; border-radius: 50%; background: #3b6fd8; color: #fff; display: grid; place-items: center; font-weight: 600; }
+
+  nav { padding: 14px 10px; border-right: 1px solid #2c2e35; }
+  .compose {
+    display: inline-flex; align-items: center; gap: 10px; margin: 0 0 14px 4px; padding: 11px 20px;
+    border-radius: 14px; background: #2f4f86; color: #e7eefc; font-weight: 600;
+  }
+  .folder { display: flex; justify-content: space-between; padding: 6px 14px; border-radius: 0 16px 16px 0; color: #c3c7cd; }
+  .folder.on { background: #2b3a55; color: #e7eefc; font-weight: 600; }
+  .folder b { font-weight: 600; }
+  .labels { margin: 18px 14px 6px; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: #7d828a; }
+  .folder .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 10px; }
+
+  .list { border-right: 1px solid #2c2e35; overflow: hidden; }
+  .msg { display: grid; grid-template-columns: 34px 1fr auto; gap: 3px 12px; padding: 12px 16px; border-bottom: 1px solid #26282e; }
+  .msg .av { grid-row: span 3; width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-weight: 600; font-size: 13px; }
+  .msg .from { color: #c9ccd1; }
+  .msg .when { color: #8d929a; font-size: 12px; }
+  .msg .subj { grid-column: 2 / -1; color: #c9ccd1; }
+  .msg .snip { grid-column: 2 / -1; color: #858a92; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .msg.unread .from, .msg.unread .subj { color: #f1f3f5; font-weight: 600; }
+  .msg.unread .when { color: #9fbdf5; font-weight: 600; }
+  .msg.sel { background: #252b38; box-shadow: inset 3px 0 0 #7aa7f5; }
+
+  article { padding: 26px 34px; overflow: hidden; }
+  article h1 { font-size: 21px; font-weight: 500; margin-bottom: 18px; }
+  .head { display: flex; align-items: center; gap: 12px; margin-bottom: 22px; }
+  .head .av { width: 40px; height: 40px; border-radius: 50%; background: #c2703d; color: #fff; display: grid; place-items: center; font-weight: 600; }
+  .head .who b { display: block; font-weight: 600; }
+  .head .who span { color: #8d929a; font-size: 12px; }
+  .head .when { margin-left: auto; color: #8d929a; font-size: 12px; }
+  article p { max-width: 62ch; margin-bottom: 14px; color: #cfd2d7; font-size: 14px; line-height: 1.55; }
+  .att { display: inline-flex; align-items: center; gap: 10px; margin-top: 6px; padding: 10px 14px; border: 1px solid #353841; border-radius: 10px; color: #c9ccd1; }
+  .att i { width: 26px; height: 30px; border-radius: 4px; background: #c4473a; }
+  .reply { display: flex; gap: 10px; margin-top: 26px; }
+  .reply span { padding: 8px 18px; border: 1px solid #3a3d46; border-radius: 18px; color: #c9ccd1; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><i></i>Example Mail</div>
+  <div class="search">Search mail</div>
+  <div class="me">A</div>
+</header>
+
+<nav>
+  <div class="compose">✎ Compose</div>
+  <div class="folder on"><span>Inbox</span><b>3</b></div>
+  <div class="folder"><span>Starred</span></div>
+  <div class="folder"><span>Snoozed</span></div>
+  <div class="folder"><span>Sent</span></div>
+  <div class="folder"><span>Drafts</span><span>1</span></div>
+  <div class="folder"><span>Archive</span></div>
+  <div class="labels">Labels</div>
+  <div class="folder"><span><i class="dot" style="background:#f9ab00"></i>Clients</span></div>
+  <div class="folder"><span><i class="dot" style="background:#34a853"></i>Travel</span></div>
+  <div class="folder"><span><i class="dot" style="background:#a28bf0"></i>Receipts</span></div>
+</nav>
+
+<section class="list">
+  <div class="msg unread sel">
+    <div class="av" style="background:#c2703d">J</div>
+    <span class="from">Jordan Lee</span><span class="when">9:41 AM</span>
+    <span class="subj">Lunch on Friday?</span>
+    <span class="snip">There's a new place by the river that does great noodles. Noon works for me if…</span>
+  </div>
+  <div class="msg unread">
+    <div class="av" style="background:#3b8f6b">P</div>
+    <span class="from">Priya Shah</span><span class="when">8:15 AM</span>
+    <span class="subj">Q3 report — final draft</span>
+    <span class="snip">Attached is the final draft with your comments folded in. Two small questions…</span>
+  </div>
+  <div class="msg unread">
+    <div class="av" style="background:#5b6bd6">N</div>
+    <span class="from">Northwind Travel</span><span class="when">7:02 AM</span>
+    <span class="subj">Your trip to Lisbon is confirmed</span>
+    <span class="snip">Booking ref NW-48213. Check-in opens 24 hours before departure.</span>
+  </div>
+  <div class="msg">
+    <div class="av" style="background:#8a5bb8">S</div>
+    <span class="from">Sam Ortiz</span><span class="when">Yesterday</span>
+    <span class="subj">Re: Photos from the weekend</span>
+    <span class="snip">Ha, the one of the dog on the boat is my favourite. Sending the rest tonight.</span>
+  </div>
+  <div class="msg">
+    <div class="av" style="background:#b8475b">C</div>
+    <span class="from">City Library</span><span class="when">Yesterday</span>
+    <span class="subj">A book you reserved is ready</span>
+    <span class="snip">“The Long Way Round” is waiting for you at the front desk until Saturday.</span>
+  </div>
+  <div class="msg">
+    <div class="av" style="background:#3d87b8">M</div>
+    <span class="from">Morgan Reyes</span><span class="when">Mon</span>
+    <span class="subj">Design review notes</span>
+    <span class="snip">Thanks all for the time today. The three things we agreed to change are…</span>
+  </div>
+  <div class="msg">
+    <div class="av" style="background:#6f8a3d">G</div>
+    <span class="from">Greenleaf Grocers</span><span class="when">Mon</span>
+    <span class="subj">Your receipt</span>
+    <span class="snip">Thanks for shopping with us. Order #20931, 14 items.</span>
+  </div>
+  <div class="msg">
+    <div class="av" style="background:#c2703d">J</div>
+    <span class="from">Jordan Lee</span><span class="when">Sun</span>
+    <span class="subj">Board games night</span>
+    <span class="snip">Count me in! I'll bring the one with the trains and too many rules.</span>
+  </div>
+  <div class="msg">
+    <div class="av" style="background:#7a7f88">T</div>
+    <span class="from">Taylor Kim</span><span class="when">Sat</span>
+    <span class="subj">Re: Moving the stand-up</span>
+    <span class="snip">10:15 works for everyone, so let's try it from next week.</span>
+  </div>
+</section>
+
+<article>
+  <h1>Lunch on Friday?</h1>
+  <div class="head">
+    <div class="av">J</div>
+    <div class="who"><b>Jordan Lee</b><span>jordan@example.org</span></div>
+    <div class="when">9:41 AM</div>
+  </div>
+  <p>Hi Alex,</p>
+  <p>There's a new place by the river that does great noodles, and they finally take bookings. Noon on Friday works for me if it does for you; I can grab a table by the window.</p>
+  <p>Also, I put together the menu and the map in case you want a look before then.</p>
+  <p>Jordan</p>
+  <div class="att"><i></i>menu-and-map.pdf · 240 KB</div>
+  <div class="reply"><span>Reply</span><span>Forward</span></div>
+</article>
+</body>
+</html>

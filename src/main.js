@@ -384,7 +384,7 @@ function accountsPayload() {
       // No page of its own right now: unloaded by auto-sleep, or never loaded
       // (prefetch off). A page that is only being read out of sight counts as
       // unloaded too: it is gone in a moment.
-      asleep: !!rec && (!rec.view || rec.checking),
+      asleep: !!rec && (!rec.view || rec.checking) && !rec.previewLoaded,
       loading: !!rec && rec.loading && !rec.checking,
     };
   });
@@ -1297,8 +1297,9 @@ function switchTo(id) {
 function startAccounts() {
   if (DIAGNOSTIC === '--shot') {
     // A render-only run loads nothing. A preview settings file may say what
-    // unread count to show for an account (previewCount); real settings never have it.
-    for (const acct of settings.accounts) views.set(acct.id, { ...newRecord(), count: Number(acct.previewCount) || 0, feedState: acct.previewSignedOut ? 'signed out' : undefined });
+    // unread count to show for an account (previewCount), and whether the sidebar
+    // shows it loaded rather than asleep (previewLoaded); real settings never have them.
+    for (const acct of settings.accounts) views.set(acct.id, { ...newRecord(), count: Number(acct.previewCount) || 0, feedState: acct.previewSignedOut ? 'signed out' : undefined, previewLoaded: !!acct.previewLoaded });
     return pushAccounts();
   }
   for (const acct of settings.accounts) ensureRecord(acct.id);
