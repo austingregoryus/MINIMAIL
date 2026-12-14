@@ -82,7 +82,7 @@ The installer installs for the current user only and is unsigned, so Windows Sma
 
 <table>
 <tr>
-<td width="50%"><img src="docs/media/settings.png" alt="Minimail's Settings window, in groups: Accounts, with a name and a colour for each; Notifications, with one row per account and its Unread count, Sound and Pop-up switches; Windows; Updates, saying whether a newer release is out; Email links, starting with Default mail app" width="360"></td>
+<td width="50%"><img src="docs/media/settings.png" alt="Minimail's Settings window: its sections listed down the left (Accounts, Notifications, Email links, Memory, General, About) and Accounts shown beside them, with a name and a colour for each account" width="360"></td>
 <td width="50%"><img src="docs/media/welcome.png" alt="Minimail the first time it runs: the wordmark, 'One window for all your web mail', and an Add an account button"></td>
 </tr>
 <tr>
@@ -152,7 +152,7 @@ Right-click for Cut, Copy and Paste, and for link and image actions. Right-click
 
 ## Settings
 
-The gear at the bottom of the sidebar. The window is sized to what is on it, in seven groups. **Accounts** has one row per account: a box for its name, over its address, and the colours it can wear. **Notifications** has one row per account, drawn as in the sidebar, with its *Unread count*, *Sound* and *Pop-up* switches. **Windows** has the taskbar badge, start at login, and the two switches for running on past the window: *Keep running when the window is closed* and *Start hidden when Windows starts Minimail*. **Updates** says whether a newer release is out, with a button for its page or to check now, and has the *Check for new releases* switch. **Email links** has *Default mail app* (making Minimail the one Windows opens for email links) and *Compose from* (which account email links open in). **Memory** has prefetch and the three unloading switches. **Troubleshooting** has *Copy activity*. When there is more of it than fits on the screen, the page scrolls under the title bar.
+The gear at the bottom of the sidebar. As in Windows' own Settings, the sections are listed down the left and one is shown at a time; Settings opens on the one last looked at. The arrow keys move through the list, and <kbd>Ctrl</kbd>+<kbd>Tab</kbd> steps through the sections from anywhere in the window. **Accounts** has one row per account: a box for its name, over its address, and the colours it can wear. **Notifications** has one row per account, drawn as in the sidebar, with its *Unread count*, *Sound* and *Pop-up* switches. **Email links** has *Default mail app* (making Minimail the one Windows opens for email links) and *Compose from* (which account email links open in). **Memory** has prefetch, how long until an idle account sleeps, and the unloading switches. **General** has the taskbar badge and *Keep running when the window is closed*, then start at login and *Start hidden when Windows starts Minimail*. **About** has the version, says whether a newer release is out (its entry in the list wears a dot while one is), with a button for its page or to check now, the *Check for new releases* switch, and *Copy activity*. The window keeps one size whichever section is showing; a section with more than fits scrolls.
 
 `%APPDATA%\minimail\settings.json` (the previous version is kept as `settings.bak.json`):
 

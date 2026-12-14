@@ -95,6 +95,8 @@ const DEBUG = !app.isPackaged || !!process.env.MINIMAIL_DEBUG;
 const SIDEBAR_W = 56;
 const COLLAPSED_W = 16; // thin strip that stays clickable when the sidebar is hidden
 const TITLEBAR_H = 40;
+const SETTINGS_W = 800; // the Settings window: its section pane on the left, the section beside it
+const SETTINGS_H = 640;
 const PREFETCH_DELAY_MS = 3000;
 // An account nobody has looked at for this long is unloaded (auto-sleep).
 const sleepDelay = () => Number(process.env.MINIMAIL_SLEEP_MS) || cleanSleepMinutes(settings.sleepMinutes) * 60 * 1000;
@@ -2283,7 +2285,8 @@ function handleKey(event, input, wc) {
       toggleSidebar();
       event.preventDefault();
     }
-  } else if (ctrl && !input.alt && input.key === 'Tab') {
+  } else if (ctrl && !input.alt && input.key === 'Tab' && wc !== (settingsWin && settingsWin.webContents)) {
+    // (In Settings, Ctrl+Tab steps through its sections instead.)
     // The next account, or the previous one with Shift, in the sidebar's order.
     if (settings.accounts.length > 1) {
       const at = settings.accounts.findIndex((a) => a.id === settings.activeId);
@@ -2570,9 +2573,14 @@ function openSettings() {
     settingsWin.focus();
     return;
   }
+  // One size whichever section is showing, so the window does not jump as they are switched between:
+  // the section pane scrolls when there is more of it. Never taller than the screen it opens on.
+  const workArea = screen.getDisplayMatching(win && !win.isDestroyed() ? win.getBounds() : screen.getPrimaryDisplay().bounds).workAreaSize;
   settingsWin = new BrowserWindow({
-    width: 540, // wide enough for an address beside its three switches
-    height: 760, // taller than needed; shrunk to fit the content just before it is shown
+    width: SETTINGS_W, // the section pane is then wide enough for an address beside its three switches
+    height: Math.min(SETTINGS_H, workArea.height - 40),
+    minWidth: SETTINGS_W,
+    minHeight: 420,
     useContentSize: true,
     parent: win && !win.isDestroyed() ? win : undefined,
     show: false,
@@ -2584,8 +2592,7 @@ function openSettings() {
     webPreferences: { preload: path.join(__dirname, 'preloads', 'shell.js'), sandbox: true },
   });
   settingsWin.setMenu(null);
-  settingsWin.once('ready-to-show', async () => {
-    await fitSettings();
+  settingsWin.once('ready-to-show', () => {
     if (settingsWin && !settingsWin.isDestroyed()) (DIAGNOSTIC ? settingsWin.showInactive() : settingsWin.show());
   });
   // Back from Windows' own Settings, where the default mail app is chosen: the answer may have changed.
@@ -2599,17 +2606,6 @@ function openSettings() {
     settingsWin = null;
   });
   settingsWin.loadFile(path.join(__dirname, 'settings', 'index.html'));
-}
-
-// Size the Settings window to its content (it grows with the number of accounts).
-async function fitSettings() {
-  const target = settingsWin;
-  if (!target || target.isDestroyed()) return;
-  // The page under the title bar scrolls when there is more of it than fits: what the window has to hold is where its content ends.
-  const height = await target.webContents.executeJavaScript("(() => { const content = document.querySelector('.content') || document.body; return Math.ceil(content.getBoundingClientRect().bottom); })()").catch(() => 0);
-  if (!settingsWin || settingsWin !== target || settingsWin.isDestroyed() || !height) return;
-  const maxHeight = screen.getDisplayMatching(target.getBounds()).workAreaSize.height - 40;
-  settingsWin.setContentSize(540, Math.min(height, maxHeight));
 }
 
 // ---------------------------------------------------------------------------
@@ -2704,7 +2700,6 @@ ipcOn('shell:menu', (p) => showAccountMenu(String(p.id), Math.round(p.x), Math.r
 ipcOn('shell:add-account', (p) => providerMenu(Math.round(p.x), Math.round(p.y)));
 ipcOn('shell:mute-menu', (p) => muteMenu(Math.round(p.x), Math.round(p.y)));
 ipcOn('window:open-settings', openSettings);
-ipcOn('window:fit-settings', fitSettings);
 // Find in page: the box in the shell's bar, for the page the main process is searching.
 ipcHandle('find:input', (text) => typeFind(text));
 ipcHandle('find:step', (direction) => stepFind(String(direction)));

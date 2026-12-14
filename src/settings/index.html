@@ -13,25 +13,54 @@
   <span class="part">Settings</span>
 </div>
 
+<div class="frame">
+<!-- One page per section, chosen in the pane on the left, as Windows' own Settings does. -->
+<nav id="nav" role="tablist" aria-orientation="vertical" aria-label="Settings sections">
+  <button class="nav-item" role="tab" type="button" id="tab-accounts" data-section="accounts" aria-controls="sec-accounts">
+    <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+    <span>Accounts</span>
+  </button>
+  <button class="nav-item" role="tab" type="button" id="tab-notifications" data-section="notifications" aria-controls="sec-notifications">
+    <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+    <span>Notifications</span>
+  </button>
+  <button class="nav-item" role="tab" type="button" id="tab-email" data-section="email" aria-controls="sec-email">
+    <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+    <span>Email links</span>
+  </button>
+  <button class="nav-item" role="tab" type="button" id="tab-memory" data-section="memory" aria-controls="sec-memory">
+    <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg>
+    <span>Memory</span>
+  </button>
+  <button class="nav-item" role="tab" type="button" id="tab-general" data-section="general" aria-controls="sec-general">
+    <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/></svg>
+    <span>General</span>
+  </button>
+  <button class="nav-item" role="tab" type="button" id="tab-about" data-section="about" aria-controls="sec-about">
+    <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+    <span>About</span>
+    <span class="nav-dot" id="about-dot" hidden title="A new release is out"></span>
+  </button>
+</nav>
+
 <div class="page">
-<div class="content">
-<main>
-  <section>
-    <div class="section-head">
-      <h2>Accounts</h2>
+<main class="content">
+  <section id="sec-accounts" role="tabpanel" aria-labelledby="tab-accounts" tabindex="-1">
+    <header class="page-head">
+      <h1>Accounts</h1>
       <p>A name and a colour tell two accounts on the same service apart. Both are optional, and neither changes the address or how the account signs in.</p>
-    </div>
+    </header>
     <div class="card">
       <div id="names"></div>
       <p class="empty" id="no-names" hidden>No accounts yet. Add one with the + button in the sidebar.</p>
     </div>
   </section>
 
-  <section>
-    <div class="section-head">
-      <h2>Notifications</h2>
+  <section id="sec-notifications" role="tabpanel" aria-labelledby="tab-notifications" tabindex="-1" hidden>
+    <header class="page-head">
+      <h1>Notifications</h1>
       <p>What each account does when new mail arrives. The unread count is the red number on its avatar in the sidebar.</p>
-    </div>
+    </header>
     <div class="card">
       <div class="acc-head"><span></span><span>Unread count</span><span>Sound</span><span>Pop-up</span></div>
       <div id="accounts"></div>
@@ -39,74 +68,11 @@
     </div>
   </section>
 
-  <section>
-    <div class="section-head">
-      <h2>Windows</h2>
-    </div>
-    <div class="card">
-      <div class="row">
-        <div>
-          <div class="label">Taskbar badge</div>
-          <div class="hint">Show the total unread count on the Windows taskbar icon.</div>
-        </div>
-        <button class="toggle" id="p-showBadge" type="button" aria-label="Taskbar badge"></button>
-      </div>
-
-      <div class="row">
-        <div>
-          <div class="label">Start at login</div>
-          <div class="hint">Launch Minimail when you sign in to Windows.</div>
-        </div>
-        <button class="toggle" id="p-launchOnStartup" type="button" aria-label="Start at login"></button>
-      </div>
-
-      <div class="row">
-        <div>
-          <div class="label">Keep running when the window is closed</div>
-          <div class="hint">Closing the window only hides it. Minimail keeps checking for mail; click its icon next to the clock to get the window back, and quit from that icon’s right-click menu.</div>
-        </div>
-        <button class="toggle" id="p-closeToTray" type="button" aria-label="Keep running when the window is closed"></button>
-      </div>
-
-      <div class="row">
-        <div>
-          <div class="label">Start hidden when Windows starts Minimail</div>
-          <div class="hint">With “Start at login” on, Minimail comes up as only an icon next to the clock. It needs “Keep running” on as well.</div>
-        </div>
-        <button class="toggle" id="p-startHidden" type="button" aria-label="Start hidden when Windows starts Minimail"></button>
-      </div>
-    </div>
-  </section>
-
-  <section>
-    <div class="section-head">
-      <h2>Updates</h2>
-      <p>Minimail can let you know when a new release is out. Installing it stays with you.</p>
-    </div>
-    <div class="card">
-      <div class="row" id="update-row">
-        <div>
-          <div class="label" id="update-label">Has not checked yet</div>
-          <div class="hint" id="update-hint">Minimail checks once a day.</div>
-        </div>
-        <button class="action" id="update-action" type="button">Check now</button>
-      </div>
-
-      <div class="row">
-        <div>
-          <div class="label">Check for new releases</div>
-          <div class="hint">Once a day, Minimail asks GitHub which release is the newest. That request carries nothing about you or your mail, and nothing is downloaded or installed: the installer is yours to run from the release page.</div>
-        </div>
-        <button class="toggle" id="p-checkUpdates" type="button" aria-label="Check for new releases"></button>
-      </div>
-    </div>
-  </section>
-
-  <section>
-    <div class="section-head">
-      <h2>Email links</h2>
-      <p>Email links clicked anywhere in Windows.</p>
-    </div>
+  <section id="sec-email" role="tabpanel" aria-labelledby="tab-email" tabindex="-1" hidden>
+    <header class="page-head">
+      <h1>Email links</h1>
+      <p>What happens when you click an email address anywhere in Windows.</p>
+    </header>
     <div class="card">
       <div class="row" id="mail-row">
         <div>
@@ -126,11 +92,12 @@
     </div>
   </section>
 
-  <section>
-    <div class="section-head">
-      <h2>Memory</h2>
+  <section id="sec-memory" role="tabpanel" aria-labelledby="tab-memory" tabindex="-1" hidden>
+    <header class="page-head">
+      <h1>Memory</h1>
       <p>An account&#8217;s page costs memory while it is open. These switches unload pages that are not in use, and load them again when they are needed.</p>
-    </div>
+    </header>
+    <h2 class="group-head">Background accounts</h2>
     <div class="card">
       <div class="row">
         <div>
@@ -159,7 +126,10 @@
           <option value="30">30 minutes</option>
         </select>
       </div>
+    </div>
 
+    <h2 class="group-head">Save more</h2>
+    <div class="card">
       <div class="row">
         <div>
           <div class="label">Also unload Proton, Outlook, Yahoo and AOL accounts</div>
@@ -171,17 +141,85 @@
       <div class="row">
         <div>
           <div class="label">Also unload the account on screen when I&#8217;m away</div>
-          <div class="hint">Once the window has been minimized or fully covered for 10 minutes, unload the Gmail account it is showing as well. New mail is still notified; it reloads when you come back. Never while you have a compose open.</div>
+          <div class="hint">Once the window has been minimized or fully covered for the &#8220;Sleep after&#8221; time, unload the Gmail account it is showing as well. New mail is still notified; it reloads when you come back. Never while you have a compose open.</div>
         </div>
         <button class="toggle" id="p-sleepWhenAway" type="button" aria-label="Also unload the account on screen when I’m away"></button>
       </div>
     </div>
   </section>
 
-  <section>
-    <div class="section-head">
-      <h2>Troubleshooting</h2>
+  <section id="sec-general" role="tabpanel" aria-labelledby="tab-general" tabindex="-1" hidden>
+    <header class="page-head">
+      <h1>General</h1>
+      <p>How Minimail sits in Windows: the taskbar, the icon next to the clock, and signing in.</p>
+    </header>
+    <h2 class="group-head">Taskbar and tray</h2>
+    <div class="card">
+      <div class="row">
+        <div>
+          <div class="label">Taskbar badge</div>
+          <div class="hint">Show the total unread count on the Windows taskbar icon.</div>
+        </div>
+        <button class="toggle" id="p-showBadge" type="button" aria-label="Taskbar badge"></button>
+      </div>
+
+      <div class="row">
+        <div>
+          <div class="label">Keep running when the window is closed</div>
+          <div class="hint">Closing the window only hides it. Minimail keeps checking for mail; click its icon next to the clock to get the window back, and quit from that icon’s right-click menu.</div>
+        </div>
+        <button class="toggle" id="p-closeToTray" type="button" aria-label="Keep running when the window is closed"></button>
+      </div>
     </div>
+
+    <h2 class="group-head">Startup</h2>
+    <div class="card">
+      <div class="row">
+        <div>
+          <div class="label">Start at login</div>
+          <div class="hint">Launch Minimail when you sign in to Windows.</div>
+        </div>
+        <button class="toggle" id="p-launchOnStartup" type="button" aria-label="Start at login"></button>
+      </div>
+
+      <div class="row">
+        <div>
+          <div class="label">Start hidden when Windows starts Minimail</div>
+          <div class="hint">With “Start at login” on, Minimail comes up as only an icon next to the clock. It needs “Keep running” on as well.</div>
+        </div>
+        <button class="toggle" id="p-startHidden" type="button" aria-label="Start hidden when Windows starts Minimail"></button>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-about" role="tabpanel" aria-labelledby="tab-about" tabindex="-1" hidden>
+    <header class="page-head about-head">
+      <img class="about-logo" src="logo.png" alt="" draggable="false">
+      <div>
+        <h1><span class="wordmark">MINIMA<span class="accent">I</span>L</span></h1>
+        <p>One window for all your web mail. Version <span id="about-version"></span>.</p>
+      </div>
+    </header>
+    <h2 class="group-head">Updates</h2>
+    <div class="card">
+      <div class="row" id="update-row">
+        <div>
+          <div class="label" id="update-label">Has not checked yet</div>
+          <div class="hint" id="update-hint">Minimail checks once a day.</div>
+        </div>
+        <button class="action" id="update-action" type="button">Check now</button>
+      </div>
+
+      <div class="row">
+        <div>
+          <div class="label">Check for new releases</div>
+          <div class="hint">Once a day, Minimail asks GitHub which release is the newest. That request carries nothing about you or your mail, and nothing is downloaded or installed: the installer is yours to run from the release page.</div>
+        </div>
+        <button class="toggle" id="p-checkUpdates" type="button" aria-label="Check for new releases"></button>
+      </div>
+    </div>
+
+    <h2 class="group-head">Troubleshooting</h2>
     <div class="card">
       <div class="row">
         <div>
@@ -193,8 +231,6 @@
     </div>
   </section>
 </main>
-
-<div class="foot"><span class="wordmark">MINIMA<span class="accent">I</span>L</span> <span id="version"></span></div>
 </div>
 </div>
 <script src="settings.js"></script>

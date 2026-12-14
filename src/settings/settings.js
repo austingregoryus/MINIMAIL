@@ -103,7 +103,7 @@ function buildRow(account) {
     toggles[key] = btn;
     row.appendChild(btn);
   }
-  return { id: account.id, el: row, ...parts, name, service, toggles, signedOut: false, serviceLine: '' };
+  return { id: account.id, el: row, ...parts, name, service, toggles, signedOut: false };
 }
 
 // One account under "Accounts": its avatar, a box for its name, and the colours.
@@ -195,7 +195,6 @@ function showOutline(outline, parts) {
 
 function renderAccounts(accounts) {
   const same = accounts.length === rows.length && accounts.every((a, i) => a.id === rows[i].id);
-  let refit = false;
   if (!same) {
     accountsEl.textContent = '';
     namesEl.textContent = '';
@@ -203,7 +202,6 @@ function renderAccounts(accounts) {
     nameRows = accounts.map(buildNameRow);
     for (const row of rows) accountsEl.appendChild(row.el);
     for (const row of nameRows) namesEl.appendChild(row.el);
-    refit = true;
   }
   accounts.forEach((a, i) => {
     const row = rows[i];
@@ -219,8 +217,6 @@ function renderAccounts(accounts) {
     if (named && a.signedOut) serviceLine += `${serviceLine ? ' — ' : ''}signed out. Choose the account in the sidebar to sign in.`;
     if (row.service.textContent !== serviceLine) row.service.textContent = serviceLine;
     row.el.classList.toggle('signed-out', !!a.signedOut);
-    refit ||= serviceLine !== row.serviceLine; // that line has just grown, or shrunk back
-    row.serviceLine = serviceLine;
     for (const key of ACCOUNT_KEYS) {
       setToggle(row.toggles[key], !a.notify || a.notify[key] !== false);
       row.toggles[key].setAttribute('aria-label', `${called}: ${COLUMN_LABELS[key]}`);
@@ -252,8 +248,6 @@ function renderAccounts(accounts) {
     pendingMoveFocus = null;
     if (targetBtn && !targetBtn.disabled) targetBtn.focus();
   }
-  // The window is sized to its content, and the rows have only now got their second line.
-  if (refit) api.fit();
 }
 
 // Which account email links from outside the app open in: a choice, or asking each time.
@@ -301,7 +295,6 @@ function showMailStatus(status) {
     hint.textContent = 'Make Minimail the app Windows opens for email links. Windows keeps that choice in its own Settings, so this button opens them on Minimail’s page.';
     button.hidden = false;
   }
-  api.fit(); // the window is sized to its content, and these words have only now arrived
 }
 
 // How long ago a moment was, in a few words.
@@ -328,6 +321,8 @@ function renderUpdate(update) {
     return;
   }
   lastUpdate = update;
+  // "About" in the pane wears a dot while a newer release is out.
+  document.getElementById('about-dot').hidden = !(update.on && update.state === 'available');
   const checked = update.checkedAt ? `Checked ${ago(update.checkedAt, Date.now())}.` : '';
   let label;
   let hint;
@@ -364,7 +359,6 @@ function renderUpdate(update) {
   updateHint.textContent = hint;
   updateAction.textContent = action || '';
   updateAction.hidden = !action;
-  api.fit(); // the window is sized to its content, and these words have only now arrived
 }
 
 updateAction.addEventListener('click', () => {
@@ -393,8 +387,58 @@ function renderPrefs(prefs = {}) {
   setRowDisabled(document.getElementById('p-startHidden'), !prefs.launchOnStartup || !prefs.closeToTray);
 }
 
+// The sections, one at a time, chosen in the pane on the left. The one last
+// looked at comes back the next time Settings is opened.
+const SECTION_KEY = 'minimail.settings.section';
+const tabs = [...document.querySelectorAll('#nav [role="tab"]')];
+
+function showSection(name, { focusTab = false } = {}) {
+  const tab = tabs.find((t) => t.dataset.section === name) || tabs[0];
+  for (const t of tabs) {
+    const chosen = t === tab;
+    t.setAttribute('aria-selected', String(chosen));
+    t.tabIndex = chosen ? 0 : -1; // one stop in the tab order; the arrow keys move within the pane
+    document.getElementById(t.getAttribute('aria-controls')).hidden = !chosen;
+  }
+  document.querySelector('.page').scrollTop = 0;
+  if (focusTab) tab.focus();
+  try {
+    localStorage.setItem(SECTION_KEY, tab.dataset.section);
+  } catch {
+    // not remembered: no harm done
+  }
+}
+
+function setUpNav() {
+  let saved = null;
+  try {
+    saved = localStorage.getItem(SECTION_KEY);
+  } catch {
+    // nothing remembered
+  }
+  showSection(saved);
+  for (const tab of tabs) tab.addEventListener('click', () => showSection(tab.dataset.section));
+  document.getElementById('nav').addEventListener('keydown', (e) => {
+    const at = tabs.indexOf(document.activeElement);
+    if (at < 0) return;
+    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: tabs.length - 1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    showSection(tabs[(to + tabs.length) % tabs.length].dataset.section, { focusTab: true });
+  });
+  // Ctrl+Tab and Ctrl+Shift+Tab step through the sections from anywhere in the window.
+  document.addEventListener('keydown', (e) => {
+    if (!e.ctrlKey || e.altKey || e.key !== 'Tab') return;
+    e.preventDefault();
+    const at = tabs.findIndex((t) => t.getAttribute('aria-selected') === 'true');
+    const to = (at + (e.shiftKey ? -1 : 1) + tabs.length) % tabs.length;
+    showSection(tabs[to].dataset.section, { focusTab: tabs.includes(document.activeElement) });
+  });
+}
+setUpNav();
+
 async function init() {
-  document.getElementById('version').textContent = await api.getVersion();
+  document.getElementById('about-version').textContent = await api.getVersion();
   const { accounts, prefs } = await api.list();
   renderAccounts(accounts);
   renderComposeFrom(accounts, prefs.composeFrom);

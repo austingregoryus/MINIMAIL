@@ -28,8 +28,6 @@ contextBridge.exposeInMainWorld('minimail', {
   // The global mute. `until` is a moment in ms; 0 turns notifications back on.
   setMute: (until) => ipcRenderer.invoke('mute:set', until),
   muteMenu: (x, y) => ipcRenderer.send('shell:mute-menu', { x, y }),
-  // The Settings window asks to be re-sized when its content grows or shrinks.
-  fit: () => ipcRenderer.send('window:fit-settings'),
   // Whether the shell's page is on screen: not minimized, not fully covered.
   setVisible: (visible) => ipcRenderer.send('shell:visibility', visible === true),
   onSound: (fn) => ipcRenderer.on('shell:sound', () => fn()),

@@ -1797,7 +1797,11 @@ async function shot(target) {
   }
   if (ofSettings) {
     target.openSettings();
-    for (let i = 0; i < 40 && !(target.settingsWin && target.settingsWin.isVisible()); i++) await sleep(100); // it is sized to its content first
+    for (let i = 0; i < 40 && !(target.settingsWin && target.settingsWin.isVisible()); i++) await sleep(100);
+    // SHOT_SECTION=accounts|notifications|email|memory|general|about shows that section of Settings.
+    if (process.env.SHOT_SECTION) {
+      await target.settingsWin.webContents.executeJavaScript(`document.querySelector('[data-section=${JSON.stringify(process.env.SHOT_SECTION)}]')?.click(); 1`).catch(() => {});
+    }
   }
   // An unpacked run cannot be the default mail app; a screenshot can still show
   // what the installed app would say (SHOT_MAIL_STATUS=default|registered|none).
