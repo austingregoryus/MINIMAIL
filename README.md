@@ -70,7 +70,7 @@ Auto-sleep is on by default. The two *Also unload…* switches are off, because 
 
 ## Install
 
-Minimail is for Windows 10 and 11. Download the x64 installer from the [latest GitHub release](https://github.com/austingregoryus/MINIMAIL/releases/latest), or build it from source:
+Minimail is for Windows 10 and 11, and also builds for [Linux](#linux). Download the x64 installer from the [latest GitHub release](https://github.com/austingregoryus/MINIMAIL/releases/latest), or build it from source:
 
 ```
 npm install
@@ -78,6 +78,23 @@ npm run dist        # -> dist/Minimail Setup <version>.exe
 ```
 
 The installer installs for the current user only and is unsigned, so Windows SmartScreen asks the first time. To run straight from the source instead, `npm start`. Both use the same profile, `%APPDATA%\minimail`, so settings and sign-ins carry over.
+
+### Linux
+
+Minimail also builds for 64-bit Linux, as an AppImage and a `.deb`. Build it on Linux (or in WSL on Windows):
+
+```
+npm ci
+npm run dist:linux  # -> dist/Minimail-<version>-x86_64.AppImage and dist/minimail_<version>_amd64.deb
+```
+
+The `.deb` installs to `/opt/Minimail`, puts `minimail` on the PATH and adds Minimail to the system's apps as a handler for email links, so Settings → Email links can make it the default. On Ubuntu 24.04 and later the `.deb` also installs the AppArmor profile Electron's sandbox needs. The AppImage needs no install, but it needs `libfuse2` (or run it with `--appimage-extract-and-run`). On systems that restrict user namespaces, such as Ubuntu 24.04, it may not start without that AppArmor profile, so the `.deb` is the safer choice there. The AppImage is not listed as a mail app unless a tool such as AppImageLauncher adds it. The profile is `~/.config/minimail`. So far both packages have been tried on Ubuntu 22.04 under WSL only.
+
+Some things depend on the desktop:
+
+- **Tray icon.** It shows the unread count and a menu with Open, the accounts and Quit. KDE and most desktops show it; stock GNOME needs the AppIndicator extension. Without a tray, keep "Keep running when the window is closed" off, or start Minimail again to get the window back.
+- **Unread count on the launcher.** Only where the desktop shows counts (Unity, KDE).
+- **Start at login.** This writes `~/.config/autostart/minimail.desktop`.
 
 ## More of it
 

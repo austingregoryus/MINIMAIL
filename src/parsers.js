@@ -384,6 +384,29 @@ function loginItemArgs(prefs) {
   return prefs && prefs.startHidden === true && prefs.closeToTray === true ? ['--hidden'] : [];
 }
 
+// What Linux desktops read at login to start Minimail: a file in
+// ~/.config/autostart, written to the freedesktop.org Desktop Entry spec.
+// An argument with a space or another reserved character is put in double
+// quotes, with " ` $ and \ escaped inside them; a backslash is then escaped
+// once more, as every string value in the file is, and a % is doubled so it is
+// not read as a field code.
+function autostartEntry({ exec, args = [], name = 'Minimail' }) {
+  const word = (value) => {
+    let text = String(value).replace(/[\r\n]/g, ' ');
+    if (/[\s"'\\><~|&;$*?#()`]/.test(text) || text === '') text = `"${text.replace(/(["`$\\])/g, '\\$1')}"`;
+    return text.replace(/\\/g, '\\\\').replace(/%/g, '%%');
+  };
+  return [
+    '[Desktop Entry]',
+    'Type=Application',
+    `Name=${String(name).replace(/[\r\n]/g, ' ')}`,
+    `Exec=${[exec, ...args].map(word).join(' ')}`,
+    'Terminal=false',
+    'X-GNOME-Autostart-enabled=true',
+    '',
+  ].join('\n');
+}
+
 // What an account may be called, from whatever was typed: one line of at most
 // 40 characters, or nothing. The address it is reached by is kept apart, and
 // never changed by this.
@@ -455,6 +478,7 @@ module.exports = {
   ZOOM_STEPS,
   samePage,
   loginItemArgs,
+  autostartEntry,
   cleanName,
   cleanColor,
   reorderAccounts,

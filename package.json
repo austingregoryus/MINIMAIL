@@ -3,9 +3,15 @@
   "productName": "Minimail",
   "version": "0.7.4",
   "description": "One window for all your web mail - Gmail, Outlook, Yahoo, Proton and more",
+  "homepage": "https://github.com/austingregoryus/MINIMAIL",
+  "author": {
+    "name": "Austin Gregory",
+    "email": "300957273+austingregoryus@users.noreply.github.com"
+  },
   "private": true,
   "license": "MIT",
   "main": "src/main.js",
+  "desktopName": "minimail.desktop",
   "scripts": {
     "start": "electron .",
     "test": "node --test",
@@ -14,7 +20,8 @@
     "icons": "node scripts/make-icon.js",
     "banner": "electron scripts/make-banner.js",
     "dist": "electron-builder --win",
-    "icon-concepts": "node scripts/icon-concepts.js"
+    "icon-concepts": "node scripts/icon-concepts.js",
+    "dist:linux": "electron-builder --linux"
   },
   "build": {
     "appId": "io.github.minimail",
@@ -27,6 +34,7 @@
       "src/**/*",
       "!src/bench.js",
       "!src/diagnostics.js",
+      "build/icon.png",
       "package.json",
       "LICENSE"
     ],
@@ -55,6 +63,40 @@
       "createStartMenuShortcut": true,
       "shortcutName": "Minimail",
       "include": "build/installer.nsh"
+    },
+    "linux": {
+      "icon": "build/icon.png",
+      "category": "Network;Email",
+      "executableName": "minimail",
+      "synopsis": "One window for all your web mail",
+      "desktop": {
+        "entry": {
+          "Name": "Minimail",
+          "GenericName": "Mail",
+          "Keywords": "mail;email;gmail;outlook;proton;",
+          "StartupWMClass": "Minimail"
+        }
+      },
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "appImage": {
+      "artifactName": "Minimail-${version}-x86_64.AppImage"
+    },
+    "deb": {
+      "artifactName": "minimail_${version}_amd64.deb"
     }
   },
   "devDependencies": {

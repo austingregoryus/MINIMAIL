@@ -440,6 +440,21 @@ test('loginItemArgs: out of sight only when asked for, and only where the window
   assert.deepEqual(p.loginItemArgs(undefined), []);
 });
 
+test('autostartEntry: a Linux autostart file that starts this build, with its arguments', () => {
+  const exec = (entry) => entry.split('\n').find((line) => line.startsWith('Exec='));
+  const plain = p.autostartEntry({ exec: '/home/ann/Apps/Minimail.AppImage', args: ['--hidden'] });
+  assert.ok(plain.startsWith('[Desktop Entry]\nType=Application\nName=Minimail\n'));
+  assert.equal(exec(plain), 'Exec=/home/ann/Apps/Minimail.AppImage --hidden');
+  assert.ok(plain.endsWith('\n'));
+  assert.equal(exec(p.autostartEntry({ exec: '/opt/Minimail/minimail' })), 'Exec=/opt/Minimail/minimail');
+  // A space means double quotes; a reserved character inside them is escaped, and the backslash doubled as in any string value
+  assert.equal(exec(p.autostartEntry({ exec: '/home/ann/My Apps/Minimail.AppImage' })), 'Exec="/home/ann/My Apps/Minimail.AppImage"');
+  assert.equal(exec(p.autostartEntry({ exec: '/home/ann/$x/m' })), 'Exec="/home/ann/\\\\$x/m"');
+  assert.equal(exec(p.autostartEntry({ exec: '/home/ann/a"b/m' })), 'Exec="/home/ann/a\\\\"b/m"');
+  assert.equal(exec(p.autostartEntry({ exec: '/home/ann/100%/m' })), 'Exec=/home/ann/100%%/m'); // not a field code
+  assert.equal(p.autostartEntry({ exec: '/a\nb' }).split('\n').length, 7); // a line break cannot start a new key
+});
+
 test('cleanName: one line of at most 40 characters, or nothing', () => {
   assert.equal(p.cleanName('  Work  '), 'Work');
   assert.equal(p.cleanName('  Main   account\n'), 'Main account'); // runs of spaces, tabs and line breaks become one space

@@ -16,7 +16,7 @@ const os = require('node:os');
 const { execFile } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const { badgeImage, dotImage, trayImage } = require('./badge');
-const { parseEmail, parseFeed, mergeFeed, unwrapGoogleRedirect, sanitizeFilename, formatCount, createRiseTracker, riseStep, settleCheckIn, CHECKIN_ZERO_HOLD_MS, MUTE_UNTIL_TURNED_OFF, isMuted, notificationPlan, withNotifyDefaults, senderPictureUrl, cleanAddress, placeWindow, zoomStep, samePage, loginItemArgs, cleanName, cleanColor, mailToRecipients, reorderAccounts, SLEEP_MINUTES_CHOICES, DEFAULT_SLEEP_MINUTES, cleanSleepMinutes } = require('./parsers');
+const { parseEmail, parseFeed, mergeFeed, unwrapGoogleRedirect, sanitizeFilename, formatCount, createRiseTracker, riseStep, settleCheckIn, CHECKIN_ZERO_HOLD_MS, MUTE_UNTIL_TURNED_OFF, isMuted, notificationPlan, withNotifyDefaults, senderPictureUrl, cleanAddress, placeWindow, zoomStep, samePage, loginItemArgs, autostartEntry, cleanName, cleanColor, mailToRecipients, reorderAccounts, SLEEP_MINUTES_CHOICES, DEFAULT_SLEEP_MINUTES, cleanSleepMinutes } = require('./parsers');
 const { PROVIDERS, PROVIDER_ORDER, classifyUrl, isSignInUrl, signedOut, messageUrl, webUrl, accountColor } = require('./providers');
 const { mailClientEntries, CLIENT_KEY } = require('./mailclient');
 const { RELEASES_URL, isNewer, readRelease, requestOptions, keptState, shouldCheck, afterAsk, describeUpdate } = require('./updatecheck');
@@ -424,7 +424,7 @@ function updateBadge() {
   if (badgeKey !== lastWinBadgeKey) {
     lastWinBadgeKey = badgeKey;
     if (process.platform === 'win32') win.setOverlayIcon(badgeImage(shown), `${formatCount(total)} unread${stale ? ' (includes last known counts)' : ''}`);
-    else if (process.platform === 'darwin') app.setBadgeCount(shown);
+    else app.setBadgeCount(shown); // macOS's dock; on Linux, launchers that show a count (Unity, KDE), and nothing elsewhere
   }
 }
 
@@ -1979,16 +1979,32 @@ function registerMailClient() {
   return registering;
 }
 
+// Linux: the .deb puts minimail.desktop, which handles mailto:, among the
+// system's apps, and xdg-settings can then make it the default. An AppImage
+// has no such file unless a tool like AppImageLauncher made one.
+function linuxDesktopFile() {
+  const home = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+  const dirs = [home, ...(process.env.XDG_DATA_DIRS || '/usr/local/share:/usr/share').split(':')];
+  return dirs.some((dir) => dir && fs.existsSync(path.join(dir, 'applications', 'minimail.desktop')));
+}
+
 async function mailStatus() {
+  if (process.platform === 'linux') {
+    if (!app.isPackaged) return { supported: true, os: 'linux', dev: true };
+    if (!linuxDesktopFile()) return { supported: false };
+    return { supported: true, os: 'linux', registered: true, default: app.isDefaultProtocolClient('mailto') };
+  }
   if (process.platform !== 'win32') return { supported: false };
   // An unpacked run (development, the tests) must not touch the real registration.
-  if (!app.isPackaged) return { supported: true, registered: false, dev: true };
+  if (!app.isPackaged) return { supported: true, os: 'win', registered: false, dev: true };
   const registered = await registerMailClient();
-  return { supported: true, registered, default: registered && app.isDefaultProtocolClient('mailto') };
+  return { supported: true, os: 'win', registered, default: registered && app.isDefaultProtocolClient('mailto') };
 }
 
 // Opens Windows' own Settings on the page that makes this app the default.
+// Linux lets an app make itself the default (xdg-settings), so there it is done here.
 async function makeDefaultMailApp() {
+  if (process.platform === 'linux') return app.isPackaged && linuxDesktopFile() && app.setAsDefaultProtocolClient('mailto');
   if (process.platform !== 'win32' || !app.isPackaged) return false;
   if (!(await registerMailClient())) return false;
   return await openInBrowser(`ms-settings:defaultapps?registeredAppUser=${APP_NAME}`).then(
@@ -2357,6 +2373,13 @@ function handleKey(event, input, wc) {
 // ---------------------------------------------------------------------------
 
 let tray = null;
+// Windows takes a packaged app's icon from its exe. Linux takes none from the
+// binary, so its windows are given the picture itself.
+function windowIcon() {
+  if (process.platform === 'linux') return path.join(__dirname, '..', 'build', 'icon.png');
+  return app.isPackaged ? undefined : path.join(__dirname, '..', 'build', 'icon.ico');
+}
+
 let quitting = false; // Quit was asked for: a window closing now is the app ending, not the window leaving the screen
 // The icon goes through a seam like the banners, so that a test run can stand one in
 // instead of putting an icon in the user's notification area.
@@ -2379,8 +2402,22 @@ function createTray() {
   lastTrayTipKey = null;
   tray.on('click', () => focusApp());
   tray.on('double-click', () => focusApp());
-  tray.on('right-click', () => tray.popUpContextMenu(Menu.buildFromTemplate(trayMenu())));
+  // Most Linux tray hosts (AppIndicator) never pass a click on: they show a menu
+  // set ahead of time, so the menu is set there, and set again when it changes.
+  if (process.platform === 'linux') setInterval(refreshTrayMenu, 30000).unref?.(); // keeps a mute's end time in it current
+  else tray.on('right-click', () => tray.popUpContextMenu(Menu.buildFromTemplate(trayMenu())));
   updateTray();
+}
+
+let lastTrayMenuKey = null;
+function refreshTrayMenu() {
+  if (!tray || tray.isDestroyed()) return;
+  // With no click to open the window, the menu opens it.
+  const template = [{ label: `Open ${APP_NAME}`, click: () => focusApp() }, { type: 'separator' }, ...trayMenu()];
+  const key = JSON.stringify(template, (_k, v) => (typeof v === 'function' ? undefined : v));
+  if (key === lastTrayMenuKey) return;
+  lastTrayMenuKey = key;
+  tray.setContextMenu(Menu.buildFromTemplate(template));
 }
 
 function updateTray() {
@@ -2398,6 +2435,7 @@ function updateTray() {
     lastTrayTipKey = tipKey;
     tray.setToolTip(total ? `${APP_NAME} — ${stale ? '~' : ''}${formatCount(total)} unread` : APP_NAME);
   }
+  if (process.platform === 'linux') refreshTrayMenu();
 }
 
 // Made afresh each time it is opened, so that it says what is true then.
@@ -2417,10 +2455,28 @@ function trayMenu() {
   return items;
 }
 
-// What Windows does at login follows the switches; it is told again whenever one of them moves.
+// What the system does at login follows the switches; it is told again whenever one of them moves.
 function syncLoginItem() {
   if (!app.isPackaged || DIAGNOSTIC) return;
+  if (process.platform === 'linux') return syncAutostartFile();
   app.setLoginItemSettings({ openAtLogin: !!settings.launchOnStartup, args: loginItemArgs(settings) });
+}
+
+// Linux has no login item for Electron to set: desktops start what has a file
+// in ~/.config/autostart. An AppImage runs from a mount that is gone once it
+// ends, so the file names the AppImage itself (APPIMAGE), not this binary.
+function syncAutostartFile() {
+  const file = path.join(app.getPath('appData'), 'autostart', 'minimail.desktop');
+  try {
+    if (settings.launchOnStartup) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, autostartEntry({ exec: process.env.APPIMAGE || process.execPath, args: loginItemArgs(settings), name: APP_NAME }));
+    } else {
+      fs.rmSync(file, { force: true });
+    }
+  } catch (err) {
+    log('[startup] could not update the autostart file —', err.message);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2504,7 +2560,7 @@ function createWindow() {
     show: false,
     backgroundColor: '#141519',
     autoHideMenuBar: true,
-    icon: app.isPackaged ? undefined : path.join(__dirname, '..', 'build', 'icon.ico'), // packaged apps take the icon from the exe
+    icon: windowIcon(),
     titleBarStyle: 'hidden', // native min/max/close stay (resize, snap and rounded corners intact)...
     titleBarOverlay: TITLE_BAR, // ...tinted to match our own bar
     webPreferences: { preload: path.join(__dirname, 'preloads', 'shell.js'), sandbox: true },
@@ -2588,6 +2644,7 @@ function openSettings() {
     autoHideMenuBar: true,
     backgroundColor: '#141519',
     title: `${APP_NAME} Settings`,
+    icon: windowIcon(),
     titleBarStyle: 'hidden',
     titleBarOverlay: TITLE_BAR,
     webPreferences: { preload: path.join(__dirname, 'preloads', 'shell.js'), sandbox: true },
@@ -2859,7 +2916,7 @@ if (!app.requestSingleInstanceLock()) {
   });
   app.whenReady().then(() => {
     log('[start]', APP_NAME, app.getVersion(), `electron ${process.versions.electron}`, DIAGNOSTIC || '');
-    app.setAppUserModelId(APP_ID);
+    if (process.platform === 'win32') app.setAppUserModelId(APP_ID);
     loadSettings(); // before anything below: they decide what the login item should be
     armMuteExpiry(); // a mute set before this launch may run out while the app is open
     if (app.isPackaged && !DIAGNOSTIC) registerMailClient().catch(() => {}); // Windows lists Minimail among its mail apps from now on

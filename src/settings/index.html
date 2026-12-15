@@ -71,7 +71,7 @@
   <section id="sec-email" role="tabpanel" aria-labelledby="tab-email" tabindex="-1" hidden>
     <header class="page-head">
       <h1>Email links</h1>
-      <p>What happens when you click an email address anywhere in Windows.</p>
+      <p data-linux="What happens when you click an email address in another app.">What happens when you click an email address anywhere in Windows.</p>
     </header>
     <div class="card">
       <div class="row" id="mail-row">
@@ -151,22 +151,22 @@
   <section id="sec-general" role="tabpanel" aria-labelledby="tab-general" tabindex="-1" hidden>
     <header class="page-head">
       <h1>General</h1>
-      <p>How Minimail sits in Windows: the taskbar, the icon next to the clock, and signing in.</p>
+      <p data-linux="How Minimail sits on your desktop: its tray icon, the unread count, and signing in.">How Minimail sits in Windows: the taskbar, the icon next to the clock, and signing in.</p>
     </header>
-    <h2 class="group-head">Taskbar and tray</h2>
+    <h2 class="group-head" data-linux="Tray">Taskbar and tray</h2>
     <div class="card">
       <div class="row">
         <div>
-          <div class="label">Taskbar badge</div>
-          <div class="hint">Show the total unread count on the Windows taskbar icon.</div>
+          <div class="label" data-linux="Unread count on the icons">Taskbar badge</div>
+          <div class="hint" data-linux="Show the total unread count on the tray icon, and on the launcher icon where your desktop shows counts.">Show the total unread count on the Windows taskbar icon.</div>
         </div>
-        <button class="toggle" id="p-showBadge" type="button" aria-label="Taskbar badge"></button>
+        <button class="toggle" id="p-showBadge" type="button" aria-label="Taskbar badge" data-linux-label="Unread count on the icons"></button>
       </div>
 
       <div class="row">
         <div>
           <div class="label">Keep running when the window is closed</div>
-          <div class="hint">Closing the window only hides it. Minimail keeps checking for mail; click its icon next to the clock to get the window back, and quit from that icon’s right-click menu.</div>
+          <div class="hint" data-linux="Closing the window only hides it. Minimail keeps checking for mail; open its tray icon’s menu to get the window back or to quit. Starting Minimail again also brings the window back.">Closing the window only hides it. Minimail keeps checking for mail; click its icon next to the clock to get the window back, and quit from that icon’s right-click menu.</div>
         </div>
         <button class="toggle" id="p-closeToTray" type="button" aria-label="Keep running when the window is closed"></button>
       </div>
@@ -177,17 +177,17 @@
       <div class="row">
         <div>
           <div class="label">Start at login</div>
-          <div class="hint">Launch Minimail when you sign in to Windows.</div>
+          <div class="hint" data-linux="Launch Minimail when you sign in.">Launch Minimail when you sign in to Windows.</div>
         </div>
         <button class="toggle" id="p-launchOnStartup" type="button" aria-label="Start at login"></button>
       </div>
 
       <div class="row">
         <div>
-          <div class="label">Start hidden when Windows starts Minimail</div>
-          <div class="hint">With “Start at login” on, Minimail comes up as only an icon next to the clock. It needs “Keep running” on as well.</div>
+          <div class="label" data-linux="Start hidden at login">Start hidden when Windows starts Minimail</div>
+          <div class="hint" data-linux="With “Start at login” on, Minimail comes up as only its tray icon. It needs “Keep running” on as well.">With “Start at login” on, Minimail comes up as only an icon next to the clock. It needs “Keep running” on as well.</div>
         </div>
-        <button class="toggle" id="p-startHidden" type="button" aria-label="Start hidden when Windows starts Minimail"></button>
+        <button class="toggle" id="p-startHidden" type="button" aria-label="Start hidden when Windows starts Minimail" data-linux-label="Start hidden at login"></button>
       </div>
     </div>
   </section>

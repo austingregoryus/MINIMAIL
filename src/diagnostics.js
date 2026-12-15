@@ -1806,7 +1806,7 @@ async function shot(target) {
   // An unpacked run cannot be the default mail app; a screenshot can still show
   // what the installed app would say (SHOT_MAIL_STATUS=default|registered|none).
   if (ofSettings && process.env.SHOT_MAIL_STATUS) {
-    target.settingsWin.webContents.send('mail:status', { supported: true, registered: process.env.SHOT_MAIL_STATUS !== 'none', default: process.env.SHOT_MAIL_STATUS === 'default' });
+    target.settingsWin.webContents.send('mail:status', { supported: true, os: process.platform === 'linux' ? 'linux' : 'win', registered: process.env.SHOT_MAIL_STATUS !== 'none', default: process.env.SHOT_MAIL_STATUS === 'default' });
   }
   // SHOT_PAGE=<html file> puts a made-up page where the account being shown would be
   // (scripts/demo-inbox.html for the README): a shot otherwise loads no mail page at all.

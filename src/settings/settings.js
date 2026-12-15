@@ -277,12 +277,23 @@ function renderComposeFrom(accounts, composeFrom) {
 // Whether Windows opens email links here. Windows decides that in its own
 // Settings; the button opens them on this app's page there, and the text says
 // what to do once they are open.
+// On Linux the app makes itself the default, so the words differ there.
 function showMailStatus(status) {
   const row = document.getElementById('mail-row');
   const hint = document.getElementById('mail-status');
   const button = document.getElementById('mail-default');
   if (!status || !status.supported) {
     row.hidden = true;
+    return;
+  }
+  row.hidden = false;
+  if (status.os === 'linux') {
+    hint.textContent = status.dev
+      ? 'Only the installed app can be your default mail app.'
+      : status.default
+        ? 'Minimail is your default mail app: email links open here.'
+        : 'Make Minimail the app your desktop opens for email links.';
+    button.hidden = !!(status.dev || status.default);
     return;
   }
   if (status.dev) {
@@ -437,7 +448,17 @@ function setUpNav() {
 }
 setUpNav();
 
+// Which system this is. The page is written for Windows; elements with a
+// data-linux (text) or data-linux-label (aria-label) say it the Linux way.
+const OS = /^Win/i.test(navigator.platform) ? 'win' : /^Mac/i.test(navigator.platform) ? 'mac' : 'linux';
+function useSystemWords() {
+  if (OS !== 'linux') return;
+  for (const el of document.querySelectorAll('[data-linux]')) el.textContent = el.dataset.linux;
+  for (const el of document.querySelectorAll('[data-linux-label]')) el.setAttribute('aria-label', el.dataset.linuxLabel);
+}
+
 async function init() {
+  useSystemWords();
   document.getElementById('about-version').textContent = await api.getVersion();
   const { accounts, prefs } = await api.list();
   renderAccounts(accounts);
@@ -464,8 +485,14 @@ async function init() {
   });
   document.getElementById('mail-default').addEventListener('click', async () => {
     const hint = document.getElementById('mail-status');
+    const done = await api.makeDefaultMail();
+    if (OS === 'linux') {
+      if (done) showMailStatus({ supported: true, os: 'linux', default: true });
+      else hint.textContent = 'Your desktop did not take the change. Choose Minimail for email in your system’s default apps settings.';
+      return;
+    }
     // The status is asked for again when this window gets the focus back.
-    hint.textContent = await api.makeDefaultMail()
+    hint.textContent = done
       ? 'Windows’ Settings is open on Minimail’s page: click Set default at the top of it, then come back here.'
       : 'Windows’ Settings did not open. Open the Start menu, type “default apps”, choose Minimail, then click Set default.';
   });
