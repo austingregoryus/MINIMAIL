@@ -116,7 +116,7 @@ npm ci
 npm run dist:mac    # -> dist/Minimail-<version>-arm64.dmg and dist/Minimail-<version>-x64.dmg
 ```
 
-Signing needs a "Developer ID Application" certificate in the keychain; electron-builder finds it. To notarize as well, store your Apple credentials with `xcrun notarytool store-credentials <profile>` and build with `APPLE_KEYCHAIN_PROFILE=<profile> npm run dist:mac`. Without that variable the build is signed but not notarized. The profile is `~/Library/Application Support/minimail`.
+Signing needs a "Developer ID Application" certificate in the keychain; electron-builder finds it. To notarize as well, store your Apple credentials with `xcrun notarytool store-credentials <profile>` and build with `APPLE_KEYCHAIN_PROFILE=<profile> npm run dist:mac`. The build then signs, notarizes and staples the DMG files themselves as well (scripts/notarize-dmg.js), so they pass Gatekeeper with no steps after it. Without that variable the app is signed but not notarized, and the DMGs are left unsigned. The profile is `~/Library/Application Support/minimail`.
 
 On a Mac, Minimail works the way Mac apps do:
 
