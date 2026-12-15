@@ -1,7 +1,7 @@
 {
   "name": "minimail",
   "productName": "Minimail",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "description": "One window for all your web mail - Gmail, Outlook, Yahoo, Proton and more",
   "homepage": "https://github.com/austingregoryus/MINIMAIL",
   "author": {
@@ -102,7 +102,6 @@
     "mac": {
       "icon": "build/icon.png",
       "category": "public.app-category.productivity",
-      "identity": "AUSTIN MARK GREGORY (2U9V3VK2J9)",
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
       "entitlements": "build/entitlements.mac.plist",

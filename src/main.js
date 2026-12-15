@@ -2420,15 +2420,17 @@ function createTray() {
   if (!tray) return;
   lastTrayIconKey = null;
   lastTrayTipKey = null;
-  // Most Linux tray hosts (AppIndicator) never pass a click on: they show a menu
-  // set ahead of time, so the menu is set there, and set again when it changes.
-  // A menu bar icon opens its menu on any click, so macOS takes the same menu.
-  if (process.platform === 'linux' || IS_MAC) setInterval(refreshTrayMenu, 30000).unref?.(); // keeps a mute's end time in it current
-  else {
+  // A click opens the window, where the tray passes clicks on (Windows, and Linux
+  // trays such as KDE's). A macOS menu bar icon opens its menu on any click instead.
+  if (!IS_MAC) {
     tray.on('click', () => focusApp());
     tray.on('double-click', () => focusApp());
-    tray.on('right-click', () => tray.popUpContextMenu(Menu.buildFromTemplate(trayMenu())));
   }
+  // Most Linux tray hosts (AppIndicator) never pass a click on: they show a menu
+  // set ahead of time, so the menu is set there, and set again when it changes.
+  // macOS takes the same menu.
+  if (process.platform === 'linux' || IS_MAC) setInterval(refreshTrayMenu, 30000).unref?.(); // keeps a mute's end time in it current
+  else tray.on('right-click', () => tray.popUpContextMenu(Menu.buildFromTemplate(trayMenu())));
   updateTray();
 }
 

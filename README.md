@@ -70,7 +70,18 @@ Auto-sleep is on by default. The two *Also unload…* switches are off, because 
 
 ## Install
 
-Minimail is for Windows 10 and 11, and also builds for [Linux](#linux). Download the x64 installer from the [latest GitHub release](https://github.com/austingregoryus/MINIMAIL/releases/latest), or build it from source:
+Minimail runs on Windows 10 and 11, [Linux](#linux) and [macOS](#macos). The [latest GitHub release](https://github.com/austingregoryus/MINIMAIL/releases/latest) has an installer for each:
+
+| System | Download |
+|---|---|
+| Windows (x64) | `Minimail.Setup.<version>.exe` |
+| Linux (x64) | `minimail_<version>_amd64.deb` (Debian, Ubuntu) or `Minimail-<version>-x86_64.AppImage` |
+| macOS, Apple silicon | `Minimail-<version>-arm64.dmg` |
+| macOS, Intel | `Minimail-<version>-x64.dmg` |
+
+### Windows
+
+Download the installer, or build it from source:
 
 ```
 npm install
@@ -95,6 +106,25 @@ Some things depend on the desktop:
 - **Tray icon.** It shows the unread count and a menu with Open, the accounts and Quit. KDE and most desktops show it; stock GNOME needs the AppIndicator extension. Without a tray, keep "Keep running when the window is closed" off, or start Minimail again to get the window back.
 - **Unread count on the launcher.** Only where the desktop shows counts (Unity, KDE).
 - **Start at login.** This writes `~/.config/autostart/minimail.desktop`.
+
+### macOS
+
+The DMGs are signed with a Developer ID and notarized by Apple, so macOS opens Minimail without a warning. Open the DMG and drag Minimail to Applications. To build them yourself, on a Mac:
+
+```
+npm ci
+npm run dist:mac    # -> dist/Minimail-<version>-arm64.dmg and dist/Minimail-<version>-x64.dmg
+```
+
+Signing needs a "Developer ID Application" certificate in the keychain; electron-builder finds it. To notarize as well, store your Apple credentials with `xcrun notarytool store-credentials <profile>` and build with `APPLE_KEYCHAIN_PROFILE=<profile> npm run dist:mac`. Without that variable the build is signed but not notarized. The profile is `~/Library/Application Support/minimail`.
+
+On a Mac, Minimail works the way Mac apps do:
+
+- **Title bar.** The window buttons are at the left of the bar, with the logo and account at the right.
+- **Closing the window** only hides it. Click the Dock icon to bring it back, and quit with Cmd+Q.
+- **Menu bar icon.** An envelope, with the unread count beside it, and a menu with Open, the accounts and Quit.
+- **Dock badge.** It shows the unread count.
+- **Default mail app.** Settings → Email links can make Minimail the app that opens email links.
 
 ## More of it
 
