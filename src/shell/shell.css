@@ -220,3 +220,16 @@ body.empty #welcome { display: flex; }
 }
 #welcome-add:hover { background: #aecbfa; }
 #welcome-add:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 2px; }
+
+/* macOS: the window's own buttons (traffic lights) sit at the left end of the bar,
+   so the logo, wordmark, account and count move to the right end, which Windows
+   keeps for its buttons and macOS leaves free. The left end stays a drag handle.
+   The find box and a download toast come in on the left, just past the buttons. */
+html.mac #titlebar { padding: 0 14px 0 84px; }
+html.mac #logo { margin-left: auto; }
+html.mac #dl-toast, html.mac #find { right: auto; left: 84px; }
+html.mac #dl-toast { max-width: calc(100% - 300px); transition: transform 0.18s ease, opacity 0.18s ease, left 0.18s ease; }
+html.mac body.finding #dl-toast { right: auto; left: 394px; max-width: calc(100% - 560px); }
+@media (max-width: 900px) {
+  html.mac body.finding #dl-toast { left: 314px; max-width: calc(100% - 480px); }
+}

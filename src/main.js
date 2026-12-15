@@ -16,6 +16,7 @@ const os = require('node:os');
 const { execFile } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const { badgeImage, dotImage, trayImage } = require('./badge');
+const { envelopeGlyph } = require('./glyph');
 const { parseEmail, parseFeed, mergeFeed, unwrapGoogleRedirect, sanitizeFilename, formatCount, createRiseTracker, riseStep, settleCheckIn, CHECKIN_ZERO_HOLD_MS, MUTE_UNTIL_TURNED_OFF, isMuted, notificationPlan, withNotifyDefaults, senderPictureUrl, cleanAddress, placeWindow, zoomStep, samePage, loginItemArgs, autostartEntry, cleanName, cleanColor, mailToRecipients, reorderAccounts, SLEEP_MINUTES_CHOICES, DEFAULT_SLEEP_MINUTES, cleanSleepMinutes } = require('./parsers');
 const { PROVIDERS, PROVIDER_ORDER, classifyUrl, isSignInUrl, signedOut, messageUrl, webUrl, accountColor } = require('./providers');
 const { mailClientEntries, CLIENT_KEY } = require('./mailclient');
@@ -24,6 +25,7 @@ const { RELEASES_URL, isNewer, readRelease, requestOptions, keptState, shouldChe
 const DIAGNOSTIC = ['--autotest', '--shot', '--experiment', '--online', '--probe', '--bench'].find((flag) => process.argv.includes(flag));
 // Started by Windows at login with the window done away with (see loginItemArgs).
 const START_HIDDEN = process.argv.includes('--hidden');
+const IS_MAC = process.platform === 'darwin';
 if (DIAGNOSTIC && app.isPackaged) process.exit(2);
 
 // The profile holds sign-ins, cookies and settings. Releases up to 0.3 were
@@ -1994,6 +1996,11 @@ async function mailStatus() {
     if (!linuxDesktopFile()) return { supported: false };
     return { supported: true, os: 'linux', registered: true, default: app.isDefaultProtocolClient('mailto') };
   }
+  // macOS lets an app make itself the default for a link, as Linux does, with no file needed.
+  if (IS_MAC) {
+    if (!app.isPackaged) return { supported: true, os: 'mac', dev: true };
+    return { supported: true, os: 'mac', registered: true, default: app.isDefaultProtocolClient('mailto') };
+  }
   if (process.platform !== 'win32') return { supported: false };
   // An unpacked run (development, the tests) must not touch the real registration.
   if (!app.isPackaged) return { supported: true, os: 'win', registered: false, dev: true };
@@ -2005,6 +2012,7 @@ async function mailStatus() {
 // Linux lets an app make itself the default (xdg-settings), so there it is done here.
 async function makeDefaultMailApp() {
   if (process.platform === 'linux') return app.isPackaged && linuxDesktopFile() && app.setAsDefaultProtocolClient('mailto');
+  if (IS_MAC) return app.isPackaged && app.setAsDefaultProtocolClient('mailto'); // unpacked, it would be the bare Electron.app
   if (process.platform !== 'win32' || !app.isPackaged) return false;
   if (!(await registerMailClient())) return false;
   return await openInBrowser(`ms-settings:defaultapps?registeredAppUser=${APP_NAME}`).then(
@@ -2385,8 +2393,20 @@ let quitting = false; // Quit was asked for: a window closing now is the app end
 // instead of putting an icon in the user's notification area.
 let trayMaker = () => (DIAGNOSTIC ? null : new Tray(trayIcon(0)));
 let trayLogo = null;
+let trayGlyph = null;
+// The menu bar's picture: an envelope drawn in black, at 1x and 2x, marked as a
+// template so that macOS shows it light or dark to suit the menu bar.
+function trayTemplate() {
+  if (!trayGlyph) {
+    trayGlyph = nativeImage.createEmpty();
+    for (const scaleFactor of [1, 2]) trayGlyph.addRepresentation({ scaleFactor, buffer: envelopeGlyph(18 * scaleFactor) });
+    trayGlyph.setTemplateImage(true);
+  }
+  return trayGlyph;
+}
 
 function trayIcon(total) {
+  if (IS_MAC) return trayTemplate(); // the count goes beside it, as text (see updateTray)
   trayLogo = trayLogo || nativeImage.createFromPath(path.join(__dirname, 'shell', 'logo.png'));
   return trayImage(trayLogo, settings.showBadge === false ? 0 : total, Math.round(16 * screen.getPrimaryDisplay().scaleFactor));
 }
@@ -2400,12 +2420,15 @@ function createTray() {
   if (!tray) return;
   lastTrayIconKey = null;
   lastTrayTipKey = null;
-  tray.on('click', () => focusApp());
-  tray.on('double-click', () => focusApp());
   // Most Linux tray hosts (AppIndicator) never pass a click on: they show a menu
   // set ahead of time, so the menu is set there, and set again when it changes.
-  if (process.platform === 'linux') setInterval(refreshTrayMenu, 30000).unref?.(); // keeps a mute's end time in it current
-  else tray.on('right-click', () => tray.popUpContextMenu(Menu.buildFromTemplate(trayMenu())));
+  // A menu bar icon opens its menu on any click, so macOS takes the same menu.
+  if (process.platform === 'linux' || IS_MAC) setInterval(refreshTrayMenu, 30000).unref?.(); // keeps a mute's end time in it current
+  else {
+    tray.on('click', () => focusApp());
+    tray.on('double-click', () => focusApp());
+    tray.on('right-click', () => tray.popUpContextMenu(Menu.buildFromTemplate(trayMenu())));
+  }
   updateTray();
 }
 
@@ -2425,17 +2448,19 @@ function updateTray() {
   const { total, stale } = unreadTotal();
   const shown = settings.showBadge === false ? 0 : total;
   const scale = screen.getPrimaryDisplay().scaleFactor;
-  const iconKey = `${shown > 99 ? 99 : shown}|${scale}`;
+  // macOS: one black-and-clear glyph the menu bar colours itself, with the count as text beside it.
+  const iconKey = IS_MAC ? `mac|${shown > 99 ? '99+' : shown || ''}` : `${shown > 99 ? 99 : shown}|${scale}`;
   if (iconKey !== lastTrayIconKey) {
     lastTrayIconKey = iconKey;
-    tray.setImage(trayIcon(total));
+    if (IS_MAC) tray.setTitle(shown ? (shown > 99 ? '99+' : String(shown)) : '', { fontType: 'monospacedDigit' });
+    else tray.setImage(trayIcon(total));
   }
   const tipKey = `${total}|${stale}`;
   if (tipKey !== lastTrayTipKey) {
     lastTrayTipKey = tipKey;
     tray.setToolTip(total ? `${APP_NAME} — ${stale ? '~' : ''}${formatCount(total)} unread` : APP_NAME);
   }
-  if (process.platform === 'linux') refreshTrayMenu();
+  if (process.platform === 'linux' || IS_MAC) refreshTrayMenu();
 }
 
 // Made afresh each time it is opened, so that it says what is true then.
@@ -2549,6 +2574,11 @@ function scheduleReleaseCheck() {
 }
 
 const TITLE_BAR = { color: '#17181c', symbolColor: '#c4c7cc', height: TITLEBAR_H };
+// The frame of a window with our own title bar. Windows and Linux draw their
+// buttons over its right end (titleBarOverlay); macOS keeps its traffic lights
+// at the left, moved down so they sit in the middle of the 40px bar.
+const TRAFFIC_LIGHTS = { x: 14, y: Math.round((TITLEBAR_H - 16) / 2) };
+const titleBarFrame = () => (IS_MAC ? { titleBarStyle: 'hidden', trafficLightPosition: TRAFFIC_LIGHTS } : { titleBarStyle: 'hidden', titleBarOverlay: TITLE_BAR });
 
 function createWindow() {
   // Where the window was last put, if that is still a place a window can be. A test run starts from the usual size.
@@ -2561,8 +2591,7 @@ function createWindow() {
     backgroundColor: '#141519',
     autoHideMenuBar: true,
     icon: windowIcon(),
-    titleBarStyle: 'hidden', // native min/max/close stay (resize, snap and rounded corners intact)...
-    titleBarOverlay: TITLE_BAR, // ...tinted to match our own bar
+    ...titleBarFrame(), // native window buttons stay (resize, snap and rounded corners intact), tinted to match our own bar
     webPreferences: { preload: path.join(__dirname, 'preloads', 'shell.js'), sandbox: true },
   });
   win.setMenu(null);
@@ -2593,9 +2622,14 @@ function createWindow() {
   win.on('close', (event) => {
     // With "keep running" on, the X and Ctrl+W only take the window out of sight: Minimail goes on
     // checking for mail, the icon next to the clock is the way back in, and quitting is on its menu.
-    if (!quitting && settings.closeToTray && tray && !tray.isDestroyed()) {
+    // On macOS that is how every app behaves: the Dock icon brings the window back, and Cmd+Q quits.
+    if (!quitting && ((IS_MAC && !DIAGNOSTIC) || (settings.closeToTray && tray && !tray.isDestroyed()))) {
       event.preventDefault();
-      win.hide();
+      // A full-screen window hidden as it is would leave its own empty Space behind: leave full screen first.
+      if (win.isFullScreen()) {
+        win.once('leave-full-screen', () => win && !win.isDestroyed() && win.hide());
+        win.setFullScreen(false);
+      } else win.hide();
     }
   });
   win.on('closed', () => {
@@ -2606,6 +2640,7 @@ function createWindow() {
   // A test run shows its window without taking focus: it must not interrupt what the user is doing.
   // The measurement rig keeps it hidden altogether unless its plan says otherwise.
   win.once('ready-to-show', () => {
+    windowReady = true;
     if (DIAGNOSTIC === '--bench') return;
     if (DIAGNOSTIC) win.showInactive();
     else {
@@ -2645,8 +2680,7 @@ function openSettings() {
     backgroundColor: '#141519',
     title: `${APP_NAME} Settings`,
     icon: windowIcon(),
-    titleBarStyle: 'hidden',
-    titleBarOverlay: TITLE_BAR,
+    ...titleBarFrame(),
     webPreferences: { preload: path.join(__dirname, 'preloads', 'shell.js'), sandbox: true },
   });
   settingsWin.setMenu(null);
@@ -2855,11 +2889,40 @@ app.on('web-contents-created', (_e, wc) => {
   }
 });
 
+// macOS keeps an app's menu at the top of the screen, where Cmd+Q, Cmd+, and the
+// editing shortcuts (Cmd+C, Cmd+V…) live. Elsewhere windows have no menu at all.
+// Reload is left out: in Minimail's own windows it would reload them, not the mail.
+function setMacMenu() {
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate([
+      {
+        label: APP_NAME,
+        submenu: [
+          { role: 'about' },
+          { type: 'separator' },
+          { label: 'Settings…', accelerator: 'Cmd+,', click: () => { focusApp(); openSettings(); } },
+          { type: 'separator' },
+          { role: 'services' },
+          { type: 'separator' },
+          { role: 'hide' },
+          { role: 'hideOthers' },
+          { role: 'unhide' },
+          { type: 'separator' },
+          { role: 'quit' },
+        ],
+      },
+      { role: 'editMenu' },
+      { role: 'windowMenu' },
+    ]),
+  );
+}
+
 function argWithMailTo(argv) {
   return (argv || []).find((a) => typeof a === 'string' && /^mailto:/i.test(a));
 }
 
 let pendingMailTo = null;
+let windowReady = false; // the main window's ready-to-show has come, and with it any pendingMailTo was dealt with
 let resumeTimer = null;
 let screenLocked = false;
 
@@ -2904,6 +2967,18 @@ if (!app.requestSingleInstanceLock()) {
     const mailto = argWithMailTo(argv);
     if (mailto) mailToFromOutside(mailto);
   });
+  // macOS hands a mailto: link to the running app, or to the app it starts for it, here and not in argv.
+  // One that comes before the window is ready waits for it, as one in argv does (see createWindow).
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    if (DIAGNOSTIC || !/^mailto:/i.test(url)) return;
+    if (windowReady && win && !win.isDestroyed()) mailToFromOutside(url);
+    else pendingMailTo = url;
+  });
+  // Clicking the Dock icon brings the window back, the macOS way back in once it is closed.
+  app.on('activate', () => {
+    if (!DIAGNOSTIC && windowReady) focusApp();
+  });
   // A page or helper process that ends other than cleanly is noted in the log.
   app.on('render-process-gone', (_e, wc, details) => {
     const id = accountIdFor(wc);
@@ -2917,12 +2992,13 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(() => {
     log('[start]', APP_NAME, app.getVersion(), `electron ${process.versions.electron}`, DIAGNOSTIC || '');
     if (process.platform === 'win32') app.setAppUserModelId(APP_ID);
+    if (IS_MAC) setMacMenu();
     loadSettings(); // before anything below: they decide what the login item should be
     armMuteExpiry(); // a mute set before this launch may run out while the app is open
     if (app.isPackaged && !DIAGNOSTIC) registerMailClient().catch(() => {}); // Windows lists Minimail among its mail apps from now on
     syncLoginItem();
     createTray();
-    pendingMailTo = !DIAGNOSTIC ? argWithMailTo(process.argv) || null : null;
+    pendingMailTo = DIAGNOSTIC ? null : pendingMailTo || argWithMailTo(process.argv) || null; // macOS may have given one already (open-url)
     createWindow();
     registerPowerHandlers();
     scheduleReleaseCheck();
@@ -3002,7 +3078,9 @@ if (!app.requestSingleInstanceLock()) {
       }
     }
   });
-  app.on('window-all-closed', () => app.quit());
+  app.on('window-all-closed', () => {
+    if (!IS_MAC) app.quit(); // on macOS the app stays until it is quit (the main window only ever hides there)
+  });
   app.on('before-quit', () => {
     quitting = true;
     saveSettings();

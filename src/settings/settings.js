@@ -1,5 +1,7 @@
 'use strict';
 const api = window.minimail;
+// On macOS the title bar is laid out around the traffic lights (see .mac in the stylesheet).
+if (/^Mac/i.test(navigator.platform)) document.documentElement.classList.add('mac');
 const APP_KEYS = ['showBadge', 'prefetchAccounts', 'sleepAccounts', 'dozeOthers', 'sleepWhenAway', 'launchOnStartup', 'closeToTray', 'startHidden', 'checkUpdates'];
 // Each account's switches, and the column each appears in.
 const ACCOUNT_KEYS = ['count', 'sound', 'banner'];
@@ -277,7 +279,7 @@ function renderComposeFrom(accounts, composeFrom) {
 // Whether Windows opens email links here. Windows decides that in its own
 // Settings; the button opens them on this app's page there, and the text says
 // what to do once they are open.
-// On Linux the app makes itself the default, so the words differ there.
+// On Linux and macOS the app makes itself the default, so the words differ there.
 function showMailStatus(status) {
   const row = document.getElementById('mail-row');
   const hint = document.getElementById('mail-status');
@@ -287,6 +289,15 @@ function showMailStatus(status) {
     return;
   }
   row.hidden = false;
+  if (status.os === 'mac') {
+    hint.textContent = status.dev
+      ? 'Only the installed app can be your default mail app.'
+      : status.default
+        ? 'Minimail is your default mail app: email links open here.'
+        : 'Make Minimail the app your Mac opens for email links.';
+    button.hidden = !!(status.dev || status.default);
+    return;
+  }
   if (status.os === 'linux') {
     hint.textContent = status.dev
       ? 'Only the installed app can be your default mail app.'
@@ -449,12 +460,15 @@ function setUpNav() {
 setUpNav();
 
 // Which system this is. The page is written for Windows; elements with a
-// data-linux (text) or data-linux-label (aria-label) say it the Linux way.
+// data-linux or data-mac (text) or data-linux-label or data-mac-label (aria-label)
+// say it that system's way. data-mac-hidden rows mean nothing on macOS: there
+// closing the window always only hides it, and the Dock icon brings it back.
 const OS = /^Win/i.test(navigator.platform) ? 'win' : /^Mac/i.test(navigator.platform) ? 'mac' : 'linux';
 function useSystemWords() {
-  if (OS !== 'linux') return;
-  for (const el of document.querySelectorAll('[data-linux]')) el.textContent = el.dataset.linux;
-  for (const el of document.querySelectorAll('[data-linux-label]')) el.setAttribute('aria-label', el.dataset.linuxLabel);
+  if (OS === 'win') return;
+  for (const el of document.querySelectorAll(`[data-${OS}]`)) el.textContent = el.dataset[OS];
+  for (const el of document.querySelectorAll(`[data-${OS}-label]`)) el.setAttribute('aria-label', el.dataset[`${OS}Label`]);
+  if (OS === 'mac') for (const el of document.querySelectorAll('[data-mac-hidden]')) el.hidden = true;
 }
 
 async function init() {
@@ -489,6 +503,12 @@ async function init() {
     if (OS === 'linux') {
       if (done) showMailStatus({ supported: true, os: 'linux', default: true });
       else hint.textContent = 'Your desktop did not take the change. Choose Minimail for email in your system’s default apps settings.';
+      return;
+    }
+    // macOS may ask first: the status is asked for again when this window gets the focus back.
+    if (OS === 'mac') {
+      if (done) showMailStatus(await api.mailStatus());
+      else hint.textContent = 'Your Mac did not take the change. In Mail, choose Settings, then General, and pick Minimail as the default email reader.';
       return;
     }
     // The status is asked for again when this window gets the focus back.

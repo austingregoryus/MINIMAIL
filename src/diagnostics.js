@@ -26,6 +26,9 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+// The lab's second address (see setupLab): 127.0.0.2 where the system answers on it, IPv6's loopback on macOS.
+const SIGN_IN_ADDRESS = process.platform === 'darwin' ? '::1' : '127.0.0.2';
+const SIGN_IN_HOST = process.platform === 'darwin' ? '[::1]' : '127.0.0.2';
 const { app, BrowserWindow, session, nativeImage, screen, net } = require('electron');
 const { createRiseTracker, parseWebmailTitle, parseProtonTitle } = require('./parsers');
 const { composeQuery } = require('./providers');
@@ -188,9 +191,10 @@ async function setupLab(target) {
   // The same pages on a second address, standing for a service's sign-in area:
   // as accounts.google.com is to mail.google.com — kept inside, but not where
   // the mail is.
+  // macOS only answers on 127.0.0.1 out of the box, so there the second address is IPv6's loopback.
   const signIn = http.createServer(handler);
-  await new Promise((resolve) => signIn.listen(server.address().port, '127.0.0.2', resolve));
-  lab.signIn = `http://127.0.0.2:${server.address().port}`;
+  await new Promise((resolve) => signIn.listen(server.address().port, SIGN_IN_ADDRESS, resolve));
+  lab.signIn = `http://${SIGN_IN_HOST}:${server.address().port}`;
   // …and a third, under another name, for a site that is neither but that
   // signing in passes through: as www.google.com is to accounts.google.com.
   // One path of it is a bridge. (Still this machine: localhost is loopback.)
@@ -238,7 +242,7 @@ async function setupLab(target) {
     localproton: { ...shared, id: 'localproton', name: 'Local test service, Proton Mail titles', short: 'Local', start: lab.url('start'), inbox: parseProtonTitle },
     // Like Gmail, its pages can show a sender's picture, kept on the service's own address.
     // …and with a sign-in area of its own, on the lab's second address, and a bridge on a third — a path signing in passes through that is neither.
-    localfeed: { ...shared, id: 'localfeed', name: 'Local test service with a feed', short: 'Local', start: lab.url('start'), feed: { url: lab.url('feed'), cookiesFor: lab.base }, senderPicture: lab.base, hosts: [...shared.hosts, '127.0.0.2'], bridges: [`${lab.bridgeSite}/bridge/`], testOrigin: [lab.base, lab.signIn, lab.bridgeSite] },
+    localfeed: { ...shared, id: 'localfeed', name: 'Local test service with a feed', short: 'Local', start: lab.url('start'), feed: { url: lab.url('feed'), cookiesFor: lab.base }, senderPicture: lab.base, hosts: [...shared.hosts, SIGN_IN_HOST], bridges: [`${lab.bridgeSite}/bridge/`], testOrigin: [lab.base, lab.signIn, lab.bridgeSite] },
   });
   return lab;
 }
@@ -1806,7 +1810,7 @@ async function shot(target) {
   // An unpacked run cannot be the default mail app; a screenshot can still show
   // what the installed app would say (SHOT_MAIL_STATUS=default|registered|none).
   if (ofSettings && process.env.SHOT_MAIL_STATUS) {
-    target.settingsWin.webContents.send('mail:status', { supported: true, os: process.platform === 'linux' ? 'linux' : 'win', registered: process.env.SHOT_MAIL_STATUS !== 'none', default: process.env.SHOT_MAIL_STATUS === 'default' });
+    target.settingsWin.webContents.send('mail:status', { supported: true, os: { linux: 'linux', darwin: 'mac' }[process.platform] || 'win', registered: process.env.SHOT_MAIL_STATUS !== 'none', default: process.env.SHOT_MAIL_STATUS === 'default' });
   }
   // SHOT_PAGE=<html file> puts a made-up page where the account being shown would be
   // (scripts/demo-inbox.html for the README): a shot otherwise loads no mail page at all.

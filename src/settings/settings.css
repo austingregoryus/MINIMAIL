@@ -217,3 +217,8 @@ select:hover { border-color: #4a4e57; }
 select:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
 select:disabled { opacity: 0.55; cursor: default; }
 select option { background: #1b1c22; color: #e8eaed; }
+
+/* macOS: the traffic lights are at the left of the bar, so the logo, wordmark and
+   "Settings" move to its right end, which macOS leaves free. */
+html.mac #titlebar { padding: 0 14px 0 84px; }
+html.mac #logo { margin-left: auto; }

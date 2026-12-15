@@ -1,5 +1,7 @@
 'use strict';
 const api = window.minimail;
+// On macOS the title bar is laid out around the traffic lights (see .mac in the stylesheet).
+if (/^Mac/i.test(navigator.platform)) document.documentElement.classList.add('mac');
 
 const root = document.getElementById('accounts');
 const addBtn = document.getElementById('add');
