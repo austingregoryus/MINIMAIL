@@ -448,7 +448,46 @@ function cleanSleepMinutes(value) {
   return SLEEP_MINUTES_CHOICES.includes(n) ? n : DEFAULT_SLEEP_MINUTES;
 }
 
+// An address as the activity list may show it: that list is pasted into bug
+// reports. Which site and page it was is what tells a misrouted link from a
+// good one; what a link carries — a reset token, a search, who a mail is to —
+// is left out, and a mark stands where it was.
+const LINK_GAP = '\u2026';
+const LINK_NAMES = 12; // query names shown at most
+const looksPrivate = (part) => part.length >= 20 || /@|%40/i.test(part) || (part.length >= 10 && /\d/.test(part) && /[a-z]/i.test(part));
+function linkQuery(query) {
+  if (!query) return '';
+  const parts = query.split('&').filter(Boolean);
+  const names = parts.slice(0, LINK_NAMES).map((part) => {
+    const at = part.indexOf('=');
+    const name = at < 0 ? '' : part.slice(0, at); // with no "=", the whole part may be the secret
+    return name && !looksPrivate(name) ? `${name}=${LINK_GAP}` : LINK_GAP;
+  });
+  if (parts.length > LINK_NAMES) names.push(LINK_GAP);
+  return '?' + names.join('&');
+}
+function describeLink(raw) {
+  const text = String(raw || '');
+  if (!text) return '(no address)';
+  if (/^about:blank$/i.test(text)) return 'about:blank';
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return '(not an address)';
+  }
+  if (url.protocol === 'mailto:') return `mailto:${LINK_GAP}${linkQuery(url.search.slice(1))}`;
+  if (url.protocol === 'blob:') return `blob:${/^https?:/.test(url.origin) ? url.origin : ''}/${LINK_GAP}`;
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return url.protocol + LINK_GAP;
+  const route = url.pathname.split('/').map((part) => (looksPrivate(part) ? LINK_GAP : part)).join('/');
+  // Gmail keeps its place in the fragment, searches included; only the names after a "?" in it are told.
+  const inner = url.hash.indexOf('?');
+  const hash = url.hash ? '#' + LINK_GAP + (inner < 0 ? '' : linkQuery(url.hash.slice(inner + 1))) : '';
+  return url.origin + route + linkQuery(url.search.slice(1)) + hash;
+}
+
 module.exports = {
+  describeLink,
   parseInboxCount,
   parseEmail,
   parseWebmailTitle,

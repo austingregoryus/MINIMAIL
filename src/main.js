@@ -17,12 +17,12 @@ const { execFile } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const { badgeImage, dotImage, trayImage } = require('./badge');
 const { envelopeGlyph } = require('./glyph');
-const { parseEmail, parseFeed, mergeFeed, unwrapGoogleRedirect, sanitizeFilename, formatCount, createRiseTracker, riseStep, settleCheckIn, CHECKIN_ZERO_HOLD_MS, MUTE_UNTIL_TURNED_OFF, isMuted, notificationPlan, withNotifyDefaults, senderPictureUrl, cleanAddress, placeWindow, zoomStep, samePage, loginItemArgs, autostartEntry, cleanName, cleanColor, mailToRecipients, reorderAccounts, SLEEP_MINUTES_CHOICES, DEFAULT_SLEEP_MINUTES, cleanSleepMinutes } = require('./parsers');
+const { parseEmail, parseFeed, mergeFeed, unwrapGoogleRedirect, sanitizeFilename, formatCount, createRiseTracker, riseStep, settleCheckIn, CHECKIN_ZERO_HOLD_MS, MUTE_UNTIL_TURNED_OFF, isMuted, notificationPlan, withNotifyDefaults, senderPictureUrl, cleanAddress, placeWindow, zoomStep, samePage, loginItemArgs, autostartEntry, cleanName, cleanColor, mailToRecipients, reorderAccounts, SLEEP_MINUTES_CHOICES, DEFAULT_SLEEP_MINUTES, cleanSleepMinutes, describeLink } = require('./parsers');
 const { PROVIDERS, PROVIDER_ORDER, classifyUrl, isSignInUrl, signedOut, messageUrl, webUrl, accountColor } = require('./providers');
 const { mailClientEntries, CLIENT_KEY } = require('./mailclient');
 const { RELEASES_URL, isNewer, readRelease, requestOptions, keptState, shouldCheck, afterAsk, describeUpdate } = require('./updatecheck');
 
-const DIAGNOSTIC = ['--autotest', '--shot', '--experiment', '--online', '--probe', '--bench'].find((flag) => process.argv.includes(flag));
+const DIAGNOSTIC = ['--autotest', '--shot', '--experiment', '--online', '--probe', '--bench', '--leave'].find((flag) => process.argv.includes(flag));
 // Started by Windows at login with the window done away with (see loginItemArgs).
 const START_HIDDEN = process.argv.includes('--hidden');
 const IS_MAC = process.platform === 'darwin';
@@ -157,6 +157,7 @@ const debug = (...args) => {
 // The last few hundred link and download steps, in memory only — nothing is
 // written to disk. Settings can copy them, for when a link or a download does
 // not behave and there is no other way to see what the page actually did.
+// They end up in bug reports, so an address only goes in through describeLink().
 const ACTIVITY_LINES = 300;
 const activity = [];
 function trace(kind, ...parts) {
@@ -514,7 +515,7 @@ const isBlankUrl = (url) => !url || /^about:blank$|^blob:/i.test(url);
 function startDownload(item, wc) {
   const savePath = uniquePath(downloadDir(), sanitizeFilename(item.getFilename()));
   item.setSavePath(savePath);
-  trace('download', 'start', JSON.stringify(item.getFilename()), `from ${wc && !wc.isDestroyed() ? wc.getURL().slice(0, 160) : 'a closed page'} via ${item.getURL().slice(0, 160)}`);
+  trace('download', 'start', JSON.stringify(item.getFilename()), `from ${wc && !wc.isDestroyed() ? describeLink(wc.getURL()) : 'a closed page'} via ${describeLink(item.getURL())}`);
   item.once('done', (_e, state) => {
     reservedPaths.delete(downloadPathKey(savePath));
     lastDownload = { id: crypto.randomUUID(), file: path.basename(savePath), path: state === 'completed' ? savePath : null, failed: state !== 'completed' };
@@ -880,7 +881,7 @@ const POP_OUT_CONTROLS = `(() => {
 })()`;
 
 function noteCompose(id, wc, url) {
-  trace('compose', 'open in the page', String(url).slice(0, 200));
+  trace('compose', 'open in the page', describeLink(url));
   // The controls of a reply that has just opened are drawn a moment later.
   setTimeout(() => {
     if (wc.isDestroyed()) return;
@@ -1060,6 +1061,7 @@ function sleepView(id, opts = {}) {
   if (!rec.checking) win.contentView.removeChildView(rec.view);
   rec.view.webContents.close();
   rec.view = null;
+  rec.loading = false; // it may have been put to sleep before its page had finished loading
   if (rec.titleCount !== undefined) {
     rec.countStale = true;
     updateBadge();
@@ -1824,7 +1826,7 @@ let providerMenu = (x, y) => {
 function openExternally(url, inBackground) {
   const target = webUrl(url);
   if (!target) return;
-  trace('browser', target.href);
+  trace('browser', describeLink(target.href));
   openInBrowser(target.href, process.platform === 'darwin' ? { activate: !inBackground } : undefined);
 }
 
@@ -1905,7 +1907,7 @@ function showComposePicker(mailtoUrl) {
     if (pickerWin !== picker || picker.isDestroyed() || !height) return;
     picker.setContentSize(PICKER_WIDTH, height);
     placePicker(height);
-    trace('mailto', 'asking which account', String(pickerMailTo).slice(0, 120));
+    trace('mailto', 'asking which account', describeLink(pickerMailTo));
     (DIAGNOSTIC ? picker.showInactive() : picker.show());
   });
   // Clicking anywhere else lets it go — but only once it has had focus to
@@ -2062,7 +2064,7 @@ function openMailTo(mailtoUrl, wc, accountId = null) {
   composeWindows.add(popup.webContents);
   popup.once('ready-to-show', () => (DIAGNOSTIC ? popup.showInactive() : popup.show()));
   const signedIn = provider.feed ? !!rec && rec.feedState === 'ok' : !!rec && rec.signedIn;
-  trace('mailto', id, signedIn ? 'compose' : 'sign-in first', String(mailtoUrl).slice(0, 120));
+  trace('mailto', id, signedIn ? 'compose' : 'sign-in first', describeLink(mailtoUrl));
   debug('[mailto]', id, signedIn ? 'opening compose' : 'opening sign-in');
   // A service whose compose link is safe to open cold (composeCold) is opened
   // directly unless the session is known to be signed out.
@@ -2091,6 +2093,7 @@ function openMailTo(mailtoUrl, wc, accountId = null) {
 // keeps a click "active" for about five seconds as well).
 const lastInput = new WeakMap(); // web contents -> when the last key or mouse input reached the page
 const guestInfo = new WeakMap(); // a popup's web contents -> { openedAt, byUser }
+const MOUSE_INPUT = ['mouseDown', 'mouseUp', 'mouseWheel', 'contextMenu']; // the pointer passing over a page, or leaving it, is not input
 const INPUT_FRESH_MS = 5000;
 const POPUP_FRESH_MS = 15000;
 const recentlyUsed = (wc) => Date.now() - (lastInput.get(wc) || 0) < INPUT_FRESH_MS;
@@ -2120,7 +2123,7 @@ function wireNavigation(wc) {
     if (isAppChrome() || !provider || isCheckPage(wc)) return { action: 'deny' };
     const target = unwrapGoogleRedirect(url);
     const kind = classifyUrl(target, provider);
-    trace('window.open', kind, url);
+    trace('window.open', kind, describeLink(url));
     if (kind === 'blocked') return { action: 'deny' };
     if (kind === 'mailto') {
       openMailTo(target, wc);
@@ -2153,7 +2156,7 @@ function wireNavigation(wc) {
     const kind = classifyUrl(target, provider);
     if (kind === 'app' || kind === 'blank') return;
     e.preventDefault();
-    trace('navigate', kind, url);
+    trace('navigate', kind, describeLink(url));
     if (isCheckPage(wc)) return;
     if (kind === 'download') return wc.downloadURL(target); // save the file instead of replacing the page
     if (kind === 'mailto') openMailTo(target, wc);
@@ -2173,7 +2176,7 @@ function wireNavigation(wc) {
     // A redirect that follows a click is part of the click. One a page starts
     // on its own (a signed-out session bounced to a marketing site) stays stopped.
     const clicked = userInitiated(wc);
-    trace('redirect', kind, clicked ? 'after input' : 'not asked for', e.url);
+    trace('redirect', kind, clicked ? 'after input' : 'not asked for', describeLink(e.url));
     if (kind === 'download') return wc.downloadURL(e.url);
     if (clicked && kind === 'external') openExternally(target);
     else if (clicked && kind === 'mailto') openMailTo(target, wc);
@@ -2373,8 +2376,100 @@ function handleKey(event, input, wc) {
 }
 
 // ---------------------------------------------------------------------------
-// Windows
+// Leaving: a page with unsaved changes, and quitting with something under way
 // ---------------------------------------------------------------------------
+
+// Both questions go through seams, so that a test run can answer them. One that
+// does not is never asked anything: there is nobody to answer.
+const dialogOwner = (preferred) => [preferred, win].find((w) => w && !w.isDestroyed() && w.isVisible());
+const askIn = (ask, owner, options) => (owner ? ask(owner, options) : ask(options));
+
+// Answered on the spot: Chromium waits for the answer. True = leave the page.
+let askToLeave = (wc) => {
+  if (DIAGNOSTIC) return true;
+  return askIn(dialog.showMessageBoxSync, dialogOwner(BrowserWindow.fromWebContents(wc)), {
+    type: 'warning',
+    buttons: ['Keep editing', 'Leave anyway'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+    title: APP_NAME,
+    message: 'Leave without saving?',
+    detail: 'This page says that it has changes which are not saved yet.',
+  }) === 1;
+};
+
+let askToDropDownloads = async (count) => {
+  if (DIAGNOSTIC) return true;
+  const { response } = await askIn(dialog.showMessageBox, dialogOwner(), {
+    type: 'warning',
+    buttons: ['Keep downloading', 'Quit anyway'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+    title: APP_NAME,
+    message: count === 1 ? 'A download is still under way.' : `${count} downloads are still under way.`,
+    detail: `Quitting ${APP_NAME} now cancels ${count === 1 ? 'it' : 'them'}.`,
+  });
+  return response === 1;
+};
+
+// A page may object to being left, as mail pages do over a draft they have not
+// saved. Electron then keeps the page and says nothing, which looks like a
+// close button that does not work: so the user is asked.
+function wireUnload(wc) {
+  wc.on('will-prevent-unload', (event) => {
+    const popup = BrowserWindow.fromWebContents(wc);
+    // Nobody is looking at a page that is only being read, or at a window that is only there for its download.
+    if (isCheckPage(wc) || (popup && downloadShells.has(popup)) || askToLeave(wc)) event.preventDefault(); // preventing the objection, that is: the page goes
+    else trace('page', 'kept open', 'it has unsaved changes');
+  });
+}
+
+const downloadsUnderWay = () => reservedPaths.size; // a path is held for exactly as long as its download runs
+const pageWindows = () => BrowserWindow.getAllWindows().filter((w) => w !== win && w !== settingsWin && w !== pickerWin && !w.isDestroyed());
+
+// Closes one of the windows pages have opened. False if its page is to be kept.
+const CLOSE_LIMIT_MS = 5000; // a page that hangs answers nothing: its window is then taken down
+const closePageWindow = (w) =>
+  new Promise((resolve) => {
+    if (w.isDestroyed()) return resolve(true);
+    const giveUp = setTimeout(() => !w.isDestroyed() && w.destroy(), CLOSE_LIMIT_MS);
+    const settle = (gone) => {
+      clearTimeout(giveUp);
+      resolve(gone);
+    };
+    w.once('closed', () => settle(true));
+    // After the listener in wireUnload(), which has put the question by now.
+    w.webContents.once('will-prevent-unload', (event) => {
+      if (!event.defaultPrevented) settle(false);
+    });
+    w.close();
+  });
+
+// Quitting closes every window at once, the main one with them. One window that
+// stayed for its unsaved changes would then be all that is left: Minimail still
+// running, with no way back into it. So whatever could stand in the way is
+// settled first, while everything is still there, and only then does it quit.
+let leaving = null; // null, 'asking', or 'going' once nothing stands in the way
+const mustAskToLeave = () => leaving !== 'going' && (leaving === 'asking' || downloadsUnderWay() > 0 || pageWindows().length > 0);
+async function leaveApp() {
+  if (leaving) return;
+  leaving = 'asking';
+  let go = false;
+  try {
+    go = !downloadsUnderWay() || (await askToDropDownloads(downloadsUnderWay()));
+    for (const w of go ? pageWindows() : []) {
+      if (!(await closePageWindow(w))) {
+        go = false;
+        break;
+      }
+    }
+  } finally {
+    leaving = go ? 'going' : null;
+  }
+  if (go) app.quit();
+}
 
 // ---------------------------------------------------------------------------
 // The icon next to the clock
@@ -2632,6 +2727,9 @@ function createWindow() {
         win.once('leave-full-screen', () => win && !win.isDestroyed() && win.hide());
         win.setFullScreen(false);
       } else win.hide();
+    } else if (mustAskToLeave()) {
+      event.preventDefault(); // this close ends the app: see leaveApp()
+      leaveApp();
     }
   });
   win.on('closed', () => {
@@ -2854,13 +2952,14 @@ ipcHandle('downloads:last', () => {
 // Applies to the shell, every account view, and every popup a page opens.
 app.on('web-contents-created', (_e, wc) => {
   wireNavigation(wc);
+  wireUnload(wc);
   wc.on('context-menu', (_e, params) => showContextMenu(wc, params));
   wc.on('before-input-event', (event, input) => {
     if (!input.isAutoRepeat) lastInput.set(wc, Date.now());
     handleKey(event, input, wc);
   });
   wc.on('before-mouse-event', (_e, mouse) => {
-    if (mouse.type !== 'mouseMove') lastInput.set(wc, Date.now());
+    if (MOUSE_INPUT.includes(mouse.type)) lastInput.set(wc, Date.now());
   });
   // The Back and Forward buttons of a mouse come as commands on Windows.
   wc.on('app-command', (_e, command) => {
@@ -3050,6 +3149,12 @@ if (!app.requestSingleInstanceLock()) {
         setSound(fn) {
           playSound = fn;
         },
+        setAskToLeave(fn) {
+          askToLeave = fn;
+        },
+        setAskToDropDownloads(fn) {
+          askToDropDownloads = fn;
+        },
         setAccountPref,
         setMute,
         bannerOpened,
@@ -3083,8 +3188,13 @@ if (!app.requestSingleInstanceLock()) {
   app.on('window-all-closed', () => {
     if (!IS_MAC) app.quit(); // on macOS the app stays until it is quit (the main window only ever hides there)
   });
-  app.on('before-quit', () => {
-    quitting = true;
+  app.on('before-quit', (event) => {
     saveSettings();
+    if (mustAskToLeave()) {
+      event.preventDefault();
+      leaveApp();
+      return;
+    }
+    quitting = true;
   });
 }

@@ -501,3 +501,30 @@ test('cleanSleepMinutes: accepts offered choices and defaults to 10', () => {
   assert.equal(p.cleanSleepMinutes('30'), 30);
   for (const bad of [0, -5, 15, 999, '', null, undefined, 'ten', NaN]) assert.equal(p.cleanSleepMinutes(bad), p.DEFAULT_SLEEP_MINUTES);
 });
+
+test('describeLink: tells which site and page a link was, and nothing it carried', () => {
+  const d = p.describeLink;
+  assert.equal(d('https://shop.example/reset?token=SECRET&email=me@example.com#frag'), 'https://shop.example/reset?token=…&email=…#…');
+  assert.equal(d('https://user:SECRET@shop.example/a'), 'https://shop.example/a');
+  // Secrets are as often in the path, or the whole of the query.
+  assert.equal(d('https://shop.example/reset/a8f3k2m9q1/done'), 'https://shop.example/reset/…/done');
+  assert.equal(d('https://shop.example/u/me@example.com'), 'https://shop.example/u/…');
+  assert.equal(d('https://shop.example/u/me%40example.com'), 'https://shop.example/u/…');
+  assert.equal(d('https://shop.example/unsubscribe?SECRET'), 'https://shop.example/unsubscribe?…');
+  assert.equal(d('https://shop.example/?a8f3k2m9q1SECRET=1'), 'https://shop.example/?…');
+  // What a sign-in that went to the browser is recognised by stays readable.
+  assert.equal(d('https://accounts.google.com/v3/signin/identifier?continue=https://mail.google.com/&hl=en'), 'https://accounts.google.com/v3/signin/identifier?continue=…&hl=…');
+  assert.equal(d('https://login.microsoftonline.com/common/oauth2/v2.0/authorize'), 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize');
+  // Gmail's fragment names searches and messages; only that a compose is open is told.
+  assert.equal(d('https://mail.google.com/mail/u/0/#search/from%3Aboss/FMfcgzQbfVx?compose=SECRET'), 'https://mail.google.com/mail/u/0/#…?compose=…');
+  assert.equal(d('https://mail.google.com/mail/u/0/#inbox'), 'https://mail.google.com/mail/u/0/#…');
+  assert.equal(d('mailto:me@example.com?subject=SECRET&body=SECRET'), 'mailto:…?subject=…&body=…');
+  assert.equal(d('blob:https://mail.google.com/0b1c-SECRET'), 'blob:https://mail.google.com/…');
+  assert.equal(d('data:text/html,SECRET'), 'data:…');
+  assert.equal(d('javascript:alert("SECRET")'), 'javascript:…');
+  assert.equal(d('about:blank'), 'about:blank');
+  assert.equal(d(''), '(no address)');
+  assert.equal(d(undefined), '(no address)');
+  assert.equal(d('SECRET not an address'), '(not an address)');
+  assert.equal(d('https://x.example/?' + Array.from({ length: 30 }, (_, i) => `k${i}=1`).join('&')).split('&').length, 13);
+});

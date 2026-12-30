@@ -9,6 +9,10 @@
 //                 a sender's picture on a banner, auto-sleep, and leaving by
 //                 closing the window. With MINIMAIL_EXPERIMENT_LOG=<file>, its
 //                 output goes to that file too (for a desktop of its own).
+//   --leave       Offline, and short: a page with unsaved changes, a download still
+//                 running and what quitting does about both; what "Copy activity"
+//                 tells of a link; an account put to sleep while it was loading;
+//                 what counts as the user's own click.
 //   --shot        Renders the shell (or, with SHOT=settings, the settings window)
 //                 from an isolated copy of the real settings; prints layout metrics
 //                 and writes a PNG (SHOT_OUT).
@@ -176,6 +180,12 @@ async function setupLab(target) {
     if (req.url === '/picture.png') {
       res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' });
       return res.end(lab.picture);
+    }
+    if (req.url === '/hang') return; // a page that never comes
+    if (req.url === '/slow-download') {
+      // Begins, and never ends by itself.
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="slow.bin"', 'content-length': 10000000 });
+      return res.write(Buffer.alloc(200000));
     }
     if (req.url === '/redirect-to-inbox' || req.url === '/redirect-away') {
       res.writeHead(302, { location: req.url === '/redirect-to-inbox' ? '/inbox' : 'https://outside.example.test/redirect' });
@@ -645,7 +655,7 @@ async function experiment(target) {
     await wc.executeJavaScript("(() => { const b = document.createElement('button'); b.id = 'pop-lab'; b.setAttribute('data-tooltip', 'Pop-out draft'); b.textContent = 'x'; b.style.cssText = 'position:fixed;left:400px;top:400px'; document.body.appendChild(b); location.hash = '#inbox?compose=lab-draft'; return 1; })()");
     await sleep(1500);
     const composeLines = target.activity.slice(beforeCompose).map((line) => line.replace(/^\S+ /, '')).filter((line) => line.startsWith('compose '));
-    check('a compose opened in the page is noted, with the controls the page offers to pop it out', composeLines.length === 2 && composeLines[0].includes('compose=lab-draft') && composeLines[1].includes('Pop-out draft <button'), JSON.stringify(composeLines));
+    check('a compose opened in the page is noted, with the controls the page offers to pop it out', composeLines.length === 2 && composeLines[0].endsWith('?compose=\u2026') && composeLines[1].includes('Pop-out draft <button'), JSON.stringify(composeLines));
     await wc.executeJavaScript("document.getElementById('pop-lab').remove(); history.replaceState(null, '', location.pathname); 1"); // back to the address it had
     await sleep(500);
 
@@ -1699,18 +1709,26 @@ async function experiment(target) {
       },
       setImage: (image) => trayLog.images.push(image.getSize()),
       setToolTip: (text) => trayLog.tooltips.push(text),
+      setTitle: () => {}, // macOS: the count beside the icon
+      // Linux and macOS are given the menu ahead of time, headed by a line that opens the window.
+      setContextMenu: (menu) => {
+        trayLog.opener = menu.items[0];
+        standInTray.popUpContextMenu({ items: menu.items.slice(2) });
+      },
       popUpContextMenu: (menu) => {
         trayLog.raw.push(menu);
         trayLog.menus.push(menu.items.map((item) => (item.submenu ? { label: item.label, submenu: (Array.isArray(item.submenu) ? item.submenu : item.submenu.items || []).map((one) => one.label) } : item.label)));
       },
       isDestroyed: () => false,
     };
+    const menuAhead = process.platform === 'linux' || process.platform === 'darwin';
     target.setTray(() => standInTray);
     target.createTray();
     const lastIcon = trayLog.images[trayLog.images.length - 1];
     check('Minimail has an icon next to the clock, saying how much is unread', trayLog.images.length === 1 && !!lastIcon && lastIcon.width === lastIcon.height && lastIcon.width >= 16 && /^Minimail( — ~?[\d,]+ unread)?$/.test(trayLog.tooltips[trayLog.tooltips.length - 1] || ''), JSON.stringify({ images: trayLog.images, tooltip: trayLog.tooltips[trayLog.tooltips.length - 1] }));
     await nmDescribe(feedId, { name: 'The feeder' }); // an account with a name is listed by it
-    trayLog.handlers['right-click']();
+    if (!menuAhead) trayLog.handlers['right-click']();
+    else check('the menu set ahead of time is headed by a line that opens the window', trayLog.opener.label === 'Open Minimail', trayLog.opener.label);
     const menu = trayLog.menus[trayLog.menus.length - 1];
     const menuLabels = menu.map((item) => (typeof item === 'string' ? item : item.label));
     const quiet = menu.find((item) => item && item.label === 'Notifications');
@@ -1782,6 +1800,143 @@ async function experiment(target) {
     check('the run itself completed without throwing', false, String((err && err.stack) || err).slice(0, 400));
     suite.finish();
   });
+}
+
+// ---------------------------------------------------------------------------
+// --leave
+// ---------------------------------------------------------------------------
+
+async function leave(target) {
+  const suite = checklist('leave');
+  const { check } = suite;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'minimail-downloads-'));
+  process.env.MINIMAIL_DOWNLOADS_DIR = dir;
+
+  await runOffline(target, async ({ lab, opened, offMachine }) => {
+    const until = async (condition, ms = 8000) => {
+      for (let i = 0; i < ms / 50 && !condition(); i++) await sleep(50);
+      return !!condition();
+    };
+    const state = () => target.win.webContents.executeJavaScript('window.minimail.list()');
+    const id = target.addAccount('local');
+    const wc = target.views.get(id).view.webContents;
+    const settled = () => wc.getURL().startsWith(lab.base) && !wc.isLoading();
+    await until(settled);
+
+    // --- what counts as the user's own click ------------------------------------------------
+    const redirectAway = () => wc.loadURL(lab.url('redirect-away')).catch(() => {}).then(() => sleep(300));
+    wc.sendInputEvent({ type: 'mouseEnter', x: 300, y: 300 });
+    wc.sendInputEvent({ type: 'mouseMove', x: 310, y: 310 });
+    wc.sendInputEvent({ type: 'mouseLeave', x: 0, y: 0 });
+    await sleep(200);
+    await redirectAway();
+    check('the pointer passing over a page is no click: a redirect the page starts then stays stopped', opened.length === 0, opened.join(', '));
+    wc.sendInputEvent({ type: 'mouseDown', x: 300, y: 300, button: 'left', clickCount: 1 });
+    wc.sendInputEvent({ type: 'mouseUp', x: 300, y: 300, button: 'left', clickCount: 1 });
+    await sleep(200);
+    await redirectAway();
+    check('…while one that follows a click goes to the browser', opened.length === 1 && opened[0] === 'https://outside.example.test/redirect', opened.join(', '));
+
+    // --- what "Copy activity" tells of a link -------------------------------------------------
+    const secret = 'https://outside.example.test/reset?token=SECRET123&email=someone@example.com#SECRET456';
+    await wc.executeJavaScript(`!!window.open(${JSON.stringify(secret)})`);
+    await until(() => opened.includes(secret));
+    await wc.executeJavaScript(`location.href = ${JSON.stringify(secret + '7')}; 1`);
+    await until(() => opened.includes(secret + '7'));
+    check('a link reaches the browser whole', opened.includes(secret) && opened.includes(secret + '7'), opened.join(', '));
+    target.openMailTo('mailto:someone@example.com?subject=SECRET789', wc);
+    await until(() => BrowserWindow.getAllWindows().length === 2);
+    for (const w of BrowserWindow.getAllWindows()) if (w !== target.win) w.close();
+    await until(() => BrowserWindow.getAllWindows().length === 1);
+    const told = target.activity.join('\n');
+    check('…but the activity tells only where it went, not what it carried', !/SECRET|someone/.test(told) && ['window.open external', 'navigate external', 'browser'].every((step) => told.includes(`${step} https://outside.example.test/reset?token=\u2026&email=\u2026#\u2026`)), told.split('\n').slice(-6).join(' | '));
+
+    // --- put to sleep while it was still loading ----------------------------------------------
+    target.PROVIDERS.localhang = { ...target.PROVIDERS.localfeed, id: 'localhang', start: lab.url('hang') };
+    const hanging = target.addAccount('localhang');
+    await sleep(400);
+    const row = async () => (await state()).accounts.find((a) => a.id === hanging);
+    const before = await row();
+    target.switchTo(id);
+    target.sleepView(hanging, { manual: true });
+    await sleep(300);
+    const after = await row();
+    check('an account put to sleep before its page has loaded is asleep, and not loading for good', before.loading === true && after.asleep === true && after.loading === false, JSON.stringify({ before: before.loading, asleep: after.asleep, loading: after.loading }));
+
+    // --- a page with unsaved changes ---------------------------------------------------------
+    const asked = [];
+    let answer = false; // true = leave the page
+    target.setAskToLeave((page) => {
+      asked.push(page.getURL());
+      return answer;
+    });
+    const others = () => BrowserWindow.getAllWindows().filter((w) => w !== target.win);
+    // A page only gets to object once it has been used: the script counts as the user's doing (true).
+    const unsaved = `addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = 'x'; }); 1`;
+    const openUnsaved = async () => {
+      await wc.executeJavaScript(`!!window.open(${JSON.stringify(lab.url('compose'))})`, true);
+      await until(() => others().length === 1 && others()[0].webContents.getURL().endsWith('/compose') && !others()[0].webContents.isLoading());
+      await others()[0].webContents.executeJavaScript(unsaved, true);
+      return others()[0];
+    };
+    let popup = await openUnsaved();
+    popup.close();
+    await until(() => asked.length === 1);
+    await sleep(500);
+    check('closing a window with unsaved changes asks, and keeps it if told to', asked.length === 1 && !popup.isDestroyed(), `${asked.length} asked; ${windowList().join(' | ')}`);
+
+    let ended = false;
+    app.on('will-quit', () => {
+      ended = true;
+    });
+    const stillHere = () => !ended && !!target.win && !target.win.isDestroyed() && target.win.isVisible() && !popup.isDestroyed();
+    app.quit();
+    await until(() => asked.length === 2);
+    await sleep(700);
+    check('quitting asks too, and keeping the page keeps all of Minimail, main window included', asked.length === 2 && stillHere(), `${asked.length} asked; ${windowList().join(' | ')}`);
+    target.win.close();
+    await until(() => asked.length === 3);
+    await sleep(700);
+    check('…and so does closing the main window', asked.length === 3 && stillHere(), `${asked.length} asked; ${windowList().join(' | ')}`);
+    answer = true;
+    popup.close();
+    check('told to leave it, the window closes', await until(() => popup.isDestroyed()), windowList().join(' | '));
+
+    // --- a download still running -------------------------------------------------------------
+    const downloads = [];
+    let quitAnyway = false;
+    target.setAskToDropDownloads(async (count) => {
+      downloads.push(count);
+      await sleep(400); // someone reading the question
+      return quitAnyway;
+    });
+    let item = null;
+    wc.session.once('will-download', (_e, started) => {
+      item = started;
+    });
+    wc.downloadURL(lab.url('slow-download'));
+    await until(() => item && item.getReceivedBytes() > 0);
+    popup = await openUnsaved();
+    const askedSoFar = asked.length;
+    app.quit();
+    await until(() => downloads.length === 1);
+    app.quit(); // asked for twice, the question is still put once
+    await sleep(700);
+    check('quitting with a download under way asks first, and told to wait leaves everything as it was', downloads.join() === '1' && item.getState() === 'progressing' && asked.length === askedSoFar && stillHere(), JSON.stringify({ downloads, state: item.getState(), asked: asked.length - askedSoFar }));
+    check('nothing was requested from outside this machine', offMachine.length === 0, offMachine.slice(0, 4).join(' | '));
+
+    // --- and out ---------------------------------------------------------------------------------
+    quitAnyway = true;
+    app.once('will-quit', () => {
+      check('told to go, Minimail quits, with both questions put once', downloads.join() === '1,1' && asked.length === askedSoFar + 1, JSON.stringify({ downloads, asked: asked.length - askedSoFar }));
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+      app.exit(suite.done() ? 1 : 0);
+    });
+    target.win.close();
+    await sleep(10000);
+    check('told to go, Minimail quits', false, `still running after 10 s; ${windowList().join(' | ')}`);
+  }).catch((err) => check('the run itself completed without throwing', false, String((err && err.stack) || err).slice(0, 400)));
+  suite.finish();
 }
 
 // ---------------------------------------------------------------------------
@@ -1958,6 +2113,7 @@ function run(flag, target) {
   process.on('unhandledRejection', (err) => console.log('[harness] FAIL  ' + flag + ': unhandled rejection ' + String((err && err.stack) || err).slice(0, 600)));
   const task =
     flag === '--autotest' ? autotest(target)
+    : flag === '--leave' ? leave(target)
     : flag === '--shot' ? shot(target)
     : flag === '--probe' ? probe(target)
     : flag === '--online' ? online(target)

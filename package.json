@@ -17,6 +17,7 @@
     "test": "node --test",
     "autotest": "electron . --autotest",
     "experiment": "electron . --experiment",
+    "leavetest": "electron . --leave",
     "icons": "node scripts/make-icon.js",
     "banner": "electron scripts/make-banner.js",
     "dist": "electron-builder --win",
