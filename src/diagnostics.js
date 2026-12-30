@@ -268,7 +268,7 @@ function enforceOffline() {
     if (guarded.has(ses)) return;
     guarded.add(ses);
     ses.webRequest.onBeforeRequest((details, callback) => {
-      if (/^(https?:\/\/(?:127\.0\.0\.[12]|localhost)(?::\d+)?\/|file:|data:|blob:|about:|devtools:)/i.test(details.url)) return callback({});
+      if (/^(https?:\/\/(?:127\.0\.0\.[12]|\[::1\]|localhost)(?::\d+)?\/|file:|data:|blob:|about:|devtools:)/i.test(details.url)) return callback({});
       offMachine.push(details.url.slice(0, 120));
       callback({ cancel: true });
     });
@@ -1936,8 +1936,14 @@ async function leave(target) {
     quitAnyway = true;
     app.once('will-quit', () => {
       check('told to go, Minimail quits, with both questions put once', downloads.join() === '1,1' && asked.length === askedSoFar + 1, JSON.stringify({ downloads, asked: asked.length - askedSoFar }));
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
-      app.exit(suite.done() ? 1 : 0);
+      // The tally comes before the tidying: an error thrown from here would let the app quit as if all were well.
+      const failed = suite.done();
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Windows does not let go of a file whose download is only now being cancelled: it is left in the temp folder
+      }
+      app.exit(failed ? 1 : 0);
     });
     target.win.close();
     await sleep(10000);

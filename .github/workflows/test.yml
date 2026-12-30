@@ -51,12 +51,18 @@ jobs:
       - name: Smoke test
         if: matrix.suite == 'quick'
         shell: bash
-        run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} npm run autotest
+        run: |
+          ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} npm run autotest 2>&1 | tee run.log
+          grep -q 'checks passed' run.log # a run that ends without its tally has not passed
       - name: Leaving, links and clicks
         if: matrix.suite == 'quick' && !cancelled()
         shell: bash
-        run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} npm run leavetest
+        run: |
+          ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} npm run leavetest 2>&1 | tee run.log
+          grep -q 'checks passed' run.log # a run that ends without its tally has not passed
       - name: End to end
         if: matrix.suite == 'experiment'
         shell: bash
-        run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} npm run experiment
+        run: |
+          ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} npm run experiment 2>&1 | tee run.log
+          grep -q 'checks passed' run.log # a run that ends without its tally has not passed
