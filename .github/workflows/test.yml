@@ -1,0 +1,62 @@
+name: Tests
+
+# Everything here is offline once Electron is installed: the suites run against
+# services on 127.0.0.1 and cancel any request that tries to leave the machine.
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # A pull request from a branch of this repository has been tested by its push already.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    name: ${{ matrix.suite }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        suite: [quick, experiment]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Download Electron
+        run: npx install-electron
+      # Chromium's sandbox stays on: Ubuntu restricts user namespaces, so it needs its setuid helper.
+      - name: Let Electron use its sandbox
+        if: runner.os == 'Linux'
+        run: |
+          sudo chown root:root node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+
+      - name: Unit tests
+        if: matrix.suite == 'quick'
+        run: npm test
+      - name: Smoke test
+        if: matrix.suite == 'quick'
+        shell: bash
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} npm run autotest
+      - name: Leaving, links and clicks
+        if: matrix.suite == 'quick' && !cancelled()
+        shell: bash
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} npm run leavetest
+      - name: End to end
+        if: matrix.suite == 'experiment'
+        shell: bash
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} npm run experiment
