@@ -403,6 +403,7 @@ function pushAccounts() {
     lastPushedState.set(w.webContents, serialized);
     w.webContents.send('state:changed', payload);
   }
+  if (process.platform === 'linux' || IS_MAC) refreshTrayMenu(); // set ahead of time there, and it lists the accounts by name
 }
 
 // What all the accounts have unread between them, and whether any of it is a last known count.
